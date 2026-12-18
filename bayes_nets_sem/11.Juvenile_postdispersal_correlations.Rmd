@@ -1,0 +1,632 @@
+---
+title: "11.Juvenile_vs_PostDispersal_Network_Correlations"
+author: "Alba Motes Rodrigo"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Setup
+
+```{r libraries}
+library(dplyr)
+library(purrr)
+library(tibble)
+library(ggplot2)
+library(ggcorrplot)
+library(brms)
+```
+
+```{r paths}
+data_dir <- "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data"
+```
+
+# Load all data
+
+```{r load-data}
+# Merged demographic / predictor data (built in script 4)
+emigrants_full <- read.csv(file.path(data_dir, "emigrants_full_merged.csv"))
+
+# Post-dispersal (adult) network posteriors
+prox_posteriors  <- readRDS(file.path(data_dir, "prox_posteriors.rds"))
+groom_posteriors <- readRDS(file.path(data_dir, "groom_posteriors.rds"))
+
+# Juvenile network posteriors
+prox_posteriors_juv  <- readRDS(file.path(data_dir, "prox_posteriors_juvenile.rds"))
+groom_posteriors_juv <- readRDS(file.path(data_dir, "groom_posteriors_juvenile.rds"))
+
+# Visibility indices (built in script 13): scans and ad libitum kept separate
+obs_index <- read.csv(file.path(data_dir, "observability_index.csv"))
+
+cat("emigrants_full:", nrow(emigrants_full), "rows,", ncol(emigrants_full), "columns\n")
+cat("prox_posteriors:", length(prox_posteriors), "males\n")
+cat("groom_posteriors:", length(groom_posteriors), "males\n")
+cat("prox_posteriors_juv:", length(prox_posteriors_juv), "males\n")
+cat("groom_posteriors_juv:", length(groom_posteriors_juv), "males\n")
+```
+
+> cat("emigrants_full:", nrow(emigrants_full), "rows,", ncol(emigrants_full), "columns\n")
+emigrants_full: 212 rows, 77 columns
+> cat("prox_posteriors:", length(prox_posteriors), "males\n")
+prox_posteriors: 125 males
+> cat("groom_posteriors:", length(groom_posteriors), "males\n")
+groom_posteriors: 132 males
+> cat("prox_posteriors_juv:", length(prox_posteriors_juv), "males\n")
+prox_posteriors_juv: 81 males
+> cat("groom_posteriors_juv:", length(groom_posteriors_juv), "males\n")
+groom_posteriors_juv: 77 males
+
+# Metric specs
+
+```{r specs}
+mediator_specs_adult <- list(
+  list(name = "prox_strength",      posteriors = prox_posteriors,  field = "prox_strength"),
+  list(name = "prox_degree",        posteriors = prox_posteriors,  field = "prox_degree"),
+  list(name = "groom_out_strength", posteriors = groom_posteriors, field = "groom_out_strength"),
+  list(name = "groom_in_strength",  posteriors = groom_posteriors, field = "groom_in_strength"),
+  list(name = "groom_out_degree",   posteriors = groom_posteriors, field = "groom_out_degree"),
+  list(name = "groom_in_degree",    posteriors = groom_posteriors, field = "groom_in_degree")
+)
+
+mediator_specs_juv <- list(
+  list(name = "prox_strength_juv",      posteriors = prox_posteriors_juv,  field = "prox_strength_juv"),
+  list(name = "prox_degree_juv",        posteriors = prox_posteriors_juv,  field = "prox_degree_juv"),
+  list(name = "groom_out_strength_juv", posteriors = groom_posteriors_juv, field = "groom_out_strength_juv"),
+  list(name = "groom_in_strength_juv",  posteriors = groom_posteriors_juv, field = "groom_in_strength_juv"),
+  list(name = "groom_out_degree_juv",   posteriors = groom_posteriors_juv, field = "groom_out_degree_juv"),
+  list(name = "groom_in_degree_juv",    posteriors = groom_posteriors_juv, field = "groom_in_degree_juv")
+)
+```
+
+```{r summarize-fn}
+# If you already have summarize_network_draws() defined/sourced elsewhere in
+# your project (e.g. script 5), delete this chunk and source that file instead
+# so both scripts use the identical implementation.
+summarize_network_draws <- function(draws) {
+  tibble(
+    estimate_mean   = mean(draws),
+    estimate_median = median(draws),
+    network_q025    = quantile(draws, 0.025, names = FALSE),
+    network_q975    = quantile(draws, 0.975, names = FALSE),
+    prop_positive   = mean(draws > 0),
+    prop_negative   = mean(draws < 0)
+  )
+}
+```
+
+# Correlation function
+
+Descriptive correlation: at each iteration, draw one posterior value of the
+juvenile metric and one of the post-dispersal metric independently for each
+male, correlate across males, and repeat to build a distribution of *r*.
+This distribution reflects uncertainty in network position only (not sampling
+uncertainty over males); inference is based on the regression models below.
+Only males present in **both** posterior objects (tracked as juveniles,
+dispersed, and re-tracked as adults) are included.
+
+```{r correlation-function}
+correlate_juvenile_post_dispersal <- function(adult_specs, juv_specs,
+                                               num_draws = 1000,
+                                               method = "pearson") {
+
+  adult_names <- sapply(adult_specs, function(s) s$name)
+  juv_names   <- sapply(juv_specs,   function(s) s$name)
+
+  # match juvenile "X_juv" to adult "X"
+  pairs <- list()
+  for (jn in juv_names) {
+    base_name <- sub("_juv$", "", jn)
+    if (base_name %in% adult_names) {
+      pairs[[base_name]] <- list(juv = jn, adult = base_name)
+    } else {
+      cat("No adult match found for '", jn, "' - skipping\n", sep = "")
+    }
+  }
+
+  all_results <- list()
+  all_pooled  <- list()
+
+  for (pn in names(pairs)) {
+
+    juv_spec   <- juv_specs[[which(juv_names == pairs[[pn]]$juv)]]
+    adult_spec <- adult_specs[[which(adult_names == pairs[[pn]]$adult)]]
+
+    cat("\n>>> Correlating", pairs[[pn]]$juv, "<->", pairs[[pn]]$adult, "\n")
+
+    common_codes <- intersect(names(juv_spec$posteriors), names(adult_spec$posteriors))
+
+    if (length(common_codes) < 10) {
+      cat("  Too few males with both posteriors:", length(common_codes), "- skipping\n")
+      next
+    }
+    cat("  n males =", length(common_codes), "\n")
+
+    juv_draws_avail   <- length(juv_spec$posteriors[[common_codes[1]]][[juv_spec$field]])
+    adult_draws_avail <- length(adult_spec$posteriors[[common_codes[1]]][[adult_spec$field]])
+    draws_use <- min(num_draws, juv_draws_avail, adult_draws_avail)
+
+    if (draws_use < num_draws) {
+      cat("  Requested", num_draws, "draws but only", draws_use, "available - using", draws_use, "\n")
+    }
+
+    r_all <- numeric(draws_use)
+
+    # Independent random draw per male and per period at each iteration
+    set.seed(1)
+    for (k in 1:draws_use) {
+      juv_vals   <- sapply(common_codes, function(id) sample(juv_spec$posteriors[[id]][[juv_spec$field]], 1))
+      adult_vals <- sapply(common_codes, function(id) sample(adult_spec$posteriors[[id]][[adult_spec$field]], 1))
+      r_all[k] <- cor(juv_vals, adult_vals, method = method, use = "complete.obs")
+    }
+
+    res <- summarize_network_draws(r_all) %>%
+      mutate(juvenile_metric       = pairs[[pn]]$juv,
+             post_dispersal_metric = pairs[[pn]]$adult,
+             n_males               = length(common_codes),
+             num_draws             = draws_use,
+             method                = method,
+             .before = 1)
+
+    cat(sprintf("  r mean = %6.3f  95%% CI [%6.3f, %6.3f]  pd = %4.1f%%\n",
+                res$estimate_mean, res$network_q025, res$network_q975,
+                max(res$prop_positive, res$prop_negative) * 100))
+
+    all_results[[pn]] <- res
+    all_pooled[[pn]]  <- r_all
+  }
+
+  list(summary = bind_rows(all_results), pooled = all_pooled)
+}
+```
+
+# Run correlations
+
+```{r run-correlations}
+corr_out <- correlate_juvenile_post_dispersal(
+  mediator_specs_adult, mediator_specs_juv,
+  num_draws = 1000,
+  method = "pearson"   # switch to "spearman" if strength/degree are skewed
+)
+
+print(as.data.frame(corr_out$summary), row.names = FALSE)
+```
+
+# Plot: posterior distribution of each correlation
+
+```{r plot-correlations, fig.width=9, fig.height=6}
+plot_data <- imap_dfr(corr_out$pooled, ~ tibble(pair = .y, r = .x))
+
+# Map raw metric names to clean display labels
+label_map <- c(
+  "prox_strength"      = "Proximity strength",
+  "prox_degree"        = "Proximity degree",
+  "groom_out_strength" = "Groom out-strength",
+  "groom_in_strength"  = "Groom in-strength",
+  "groom_out_degree"   = "Groom out-degree",
+  "groom_in_degree"    = "Groom in-degree"
+)
+
+plot_data$pair_label <- label_map[plot_data$pair]
+
+# order facets by posterior mean r, most positive first
+pair_order <- corr_out$summary %>%
+  arrange(desc(estimate_mean)) %>%
+  mutate(pair_label = label_map[post_dispersal_metric]) %>%
+  pull(pair_label)
+
+plot_data$pair_label <- factor(plot_data$pair_label, levels = pair_order)
+
+ggplot(plot_data, aes(x = r, fill = pair_label)) +
+  geom_density(alpha = 0.6, color = NA) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  facet_wrap(~ pair_label, scales = "free_y") +
+  scale_fill_viridis_d(guide = "none") +
+  labs(
+    x = "Correlation (r) between juvenile and post-dispersal metrics",
+    y = "Density",
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(strip.text = element_text(face = "plain"))
+```
+
+grooming metrics show consistent, non-trivial positive continuity from juvenile to adult; proximity strength is null; proximity degree is negative.
+grooming relationships seem to carry forward across the dispersal transition in a way proximity doesn't, and proximity degree even seems to invert.
+
+# Regression: does juvenile network position predict post-dispersal position?
+
+Two-stage approach (analogous to multiple imputation): at each iteration, one
+posterior value of the juvenile and of the post-dispersal metric is drawn
+independently for each male; both are standardised across males, and
+
+`post_z ~ juv_z (+ visibility) + (1 | BirthGp) + (1 | ImmGp)`
+
+is fitted in brms. Slope posteriors are pooled across iterations. Because both
+metrics are standardised, the slope tests whether males keep their *relative*
+position, not the same absolute number of partners.
+
+Three models per metric, so that the visibility adjustment is compared on the
+same males:
+
+1. juvenile metric + group effects, all males
+2. juvenile metric + group effects, males with visibility data
+3. juvenile metric + juvenile and post-dispersal visibility + group effects,
+   same males as model 2
+
+Visibility comes from the data type each network is built from (scans for
+proximity, ad libitum for grooming).
+
+```{r regression-data}
+male_info <- emigrants_full %>%
+  select(Code, BirthGp, ImmGp = ImmigrationGp1) %>%
+  distinct(Code, .keep_all = TRUE) %>%
+  left_join(obs_index %>%
+              select(Code, juv_visibility_scan, juv_visibility_adlib,
+                     post_visibility_scan, post_visibility_adlib) %>%
+              distinct(Code, .keep_all = TRUE),
+            by = "Code")
+```
+
+```{r regression-function}
+regress_juvenile_post_dispersal <- function(adult_specs, juv_specs, male_info,
+                                            n_draws = 100,
+                                            adjust_visibility = FALSE,
+                                            visibility_sample = FALSE,
+                                            keep_per_fit = 200) {
+  # adjust_visibility = TRUE -> add juvenile and post-dispersal visibility (model 3)
+  # visibility_sample = TRUE -> restrict to males with visibility data (models 2 and 3)
+
+  adult_names <- sapply(adult_specs, function(s) s$name)
+  juv_names   <- sapply(juv_specs,   function(s) s$name)
+
+  priors <- c(prior(normal(0, 1),   class = b),
+              prior(normal(0, 1),   class = Intercept),
+              prior(exponential(2), class = sd),
+              prior(exponential(1), class = sigma))
+
+  model_label <- if (adjust_visibility) {
+    "3: + visibility (visibility sample)"
+  } else if (visibility_sample) {
+    "2: base (visibility sample)"
+  } else {
+    "1: base (all males)"
+  }
+
+  all_results <- list(); all_pooled <- list()
+
+  for (jn in juv_names) {
+    an <- sub("_juv$", "", jn)
+    if (!an %in% adult_names) next
+
+    juv_spec   <- juv_specs[[which(juv_names == jn)]]
+    adult_spec <- adult_specs[[which(adult_names == an)]]
+
+    vis_type <- if (grepl("^prox", an)) "scan" else "adlib"
+    vis_cols <- c(paste0("juv_visibility_",  vis_type),
+                  paste0("post_visibility_", vis_type))
+
+    common_codes <- intersect(names(juv_spec$posteriors), names(adult_spec$posteriors))
+
+    # 1. define the analysis sample
+    base <- male_info %>%
+      filter(Code %in% common_codes, !is.na(BirthGp), !is.na(ImmGp))
+    if (adjust_visibility || visibility_sample)
+      base <- base %>% filter(if_all(all_of(vis_cols), is.finite))
+    if (nrow(base) < 10) {
+      cat("\n>>>", jn, "- too few males (", nrow(base), ") - skipping\n")
+      next
+    }
+
+    # 2. then standardise visibility on that sample
+    base <- base %>%
+      mutate(across(all_of(vis_cols), ~ as.numeric(scale(.x)), .names = "{.col}_z"),
+             BirthGp = factor(BirthGp), ImmGp = factor(ImmGp))
+
+    cat("\n>>>", jn, "->", an, "|", model_label, "| n =", nrow(base),
+        "| natal groups:", nlevels(base$BirthGp),
+        "| immigration groups:", nlevels(base$ImmGp), "\n")
+    cat("  males per natal group:", paste(table(base$BirthGp), collapse = " "),
+        "| per immigration group:", paste(table(base$ImmGp), collapse = " "), "\n")
+
+    # independent random draw per male and per period
+    make_data <- function() {
+      base %>% mutate(
+        juv  = sapply(Code, function(id) sample(juv_spec$posteriors[[id]][[juv_spec$field]], 1)),
+        post = sapply(Code, function(id) sample(adult_spec$posteriors[[id]][[adult_spec$field]], 1)),
+        juv_z  = as.numeric(scale(juv)),
+        post_z = as.numeric(scale(post)))
+    }
+
+    rhs <- "juv_z"
+    if (adjust_visibility) rhs <- paste(c(rhs, paste0(vis_cols, "_z")), collapse = " + ")
+    f <- bf(as.formula(paste("post_z ~", rhs, "+ (1 | BirthGp) + (1 | ImmGp)")))
+
+    # compile once
+    set.seed(1)
+    fit0 <- brm(f, data = make_data(), prior = priors,
+                chains = 2, iter = 2000, cores = 2, seed = 1, refresh = 0,
+                control = list(adapt_delta = 0.99), silent = 2)
+
+    slopes <- vector("list", n_draws); n_div <- 0; max_rhat <- 1
+    for (i in seq_len(n_draws)) {
+      set.seed(i)                                   # reproducible network draws
+      fk <- update(fit0, newdata = make_data(), seed = i, refresh = 0, silent = 2)
+      b  <- as_draws_df(fk)$b_juv_z
+      slopes[[i]] <- sample(b, keep_per_fit)
+      np <- nuts_params(fk)
+      n_div    <- n_div + (sum(np$Value[np$Parameter == "divergent__"]) > 0)
+      max_rhat <- max(max_rhat, max(rhat(fk), na.rm = TRUE))
+      if (i %% 20 == 0) cat("  ", i, "/", n_draws, "\n")
+    }
+    s <- unlist(slopes)
+
+    res <- tibble(juvenile_metric = jn, post_dispersal_metric = an,
+                  model = model_label, visibility_type = vis_type,
+                  n_males = nrow(base), n_network_draws = n_draws,
+                  slope_median = median(s),
+                  q025 = quantile(s, .025, names = FALSE),
+                  q975 = quantile(s, .975, names = FALSE),
+                  pd = max(mean(s > 0), mean(s < 0)),
+                  fits_with_divergences = n_div, max_rhat = max_rhat)
+
+    cat(sprintf("  slope = %6.3f [%6.3f, %6.3f]  pd = %4.1f%%  (fits with divergences: %d/%d)\n",
+                res$slope_median, res$q025, res$q975, res$pd * 100, n_div, n_draws))
+
+    key <- paste(an, model_label)
+    all_results[[key]] <- res; all_pooled[[key]] <- s
+  }
+  list(summary = bind_rows(all_results), pooled = all_pooled)
+}
+```
+
+```{r run-regressions}
+reg_m1 <- regress_juvenile_post_dispersal(mediator_specs_adult, mediator_specs_juv, male_info)
+reg_m2 <- regress_juvenile_post_dispersal(mediator_specs_adult, mediator_specs_juv, male_info,
+                                          visibility_sample = TRUE)
+reg_m3 <- regress_juvenile_post_dispersal(mediator_specs_adult, mediator_specs_juv, male_info,
+                                          visibility_sample = TRUE, adjust_visibility = TRUE)
+
+reg_summary <- bind_rows(reg_m1$summary, reg_m2$summary, reg_m3$summary) %>%
+  arrange(post_dispersal_metric, model)
+
+print(as.data.frame(reg_summary), row.names = FALSE)
+```
+
+```{r plot-regressions, fig.width=8, fig.height=5}
+p_reg <- reg_summary %>%
+  mutate(metric = label_map[post_dispersal_metric]) %>%
+  ggplot(aes(x = slope_median, y = metric, colour = model)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_pointrange(aes(xmin = q025, xmax = q975),
+                  position = position_dodge(width = 0.6)) +
+  scale_colour_viridis_d(end = 0.85) +
+  labs(x = "Standardised slope: juvenile -> post-dispersal metric (95% CI)",
+       y = NULL, colour = "Model") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+
+print(p_reg)
+```
+
+Stability check (optional): rerun one metric with more network draws and
+confirm the slope does not change.
+
+```{r regression-stability, eval=FALSE}
+stab <- regress_juvenile_post_dispersal(mediator_specs_adult[1], mediator_specs_juv[1],
+                                        male_info, n_draws = 300)
+stab$summary
+```
+
+# Save results
+
+```{r save}
+write.csv(corr_out$summary,
+          file.path(data_dir, "juvenile_vs_postdispersal_correlations.csv"),
+          row.names = FALSE)
+saveRDS(corr_out$pooled,
+        file.path(data_dir, "juvenile_vs_postdispersal_correlation_draws.rds"))
+
+# correlation density plot saved explicitly (the regression plot was drawn after it)
+p_corr <- ggplot(plot_data, aes(x = r, fill = pair_label)) +
+  geom_density(alpha = 0.6, color = NA) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  facet_wrap(~ pair_label, scales = "free_y") +
+  scale_fill_viridis_d(guide = "none") +
+  labs(x = "Correlation (r) between juvenile and post-dispersal metrics", y = "Density") +
+  theme_minimal(base_size = 12)
+
+ggsave(file.path(data_dir, "juvenile_vs_postdispersal_correlation_densities.png"),
+       plot = p_corr, width = 9, height = 6, dpi = 300)
+
+write.csv(reg_summary,
+          file.path(data_dir, "juvenile_vs_postdispersal_regression.csv"),
+          row.names = FALSE)
+saveRDS(c(reg_m1$pooled, reg_m2$pooled, reg_m3$pooled),
+        file.path(data_dir, "juvenile_vs_postdispersal_regression_slopes.rds"))
+ggsave(file.path(data_dir, "juvenile_vs_postdispersal_regression.png"),
+       plot = p_reg, width = 8, height = 5, dpi = 300)
+
+cat("\nDone. Saved:\n -",
+    file.path(data_dir, "juvenile_vs_postdispersal_correlations.csv"), "\n -",
+    file.path(data_dir, "juvenile_vs_postdispersal_correlation_draws.rds"), "\n -",
+    file.path(data_dir, "juvenile_vs_postdispersal_correlation_densities.png"), "\n -",
+    file.path(data_dir, "juvenile_vs_postdispersal_regression.csv"), "\n -",
+    file.path(data_dir, "juvenile_vs_postdispersal_regression_slopes.rds"), "\n")
+```
+
+```{r}
+check_codes <- intersect(names(prox_posteriors_juv), names(prox_posteriors)) 
+set.seed(1)
+sample_codes <- sample(check_codes, 6)
+
+par(mfrow = c(2, 3))
+for (id in sample_codes) {
+  hist(prox_posteriors[[id]]$prox_degree,
+       main = paste(id, "- adult prox_degree"),
+       xlab = "value", breaks = 30, col = "steelblue")
+}
+```
+
+# Correlation among maternal characteristics
+
+```{r}
+
+library(dplyr)
+
+maternal_label_map <- c(
+  "mother_avg_elo"              = "Maternal rank",
+  "mom_groom_proportion"        = "Maternal grooming\ninvestment",
+  "mom_prox_proportion"         = "Maternal proximity\ninvestment",
+  "mom_groom_eigen_mean"        = "Mother grooming\neigen-centrality",
+  "mom_prox_eigen_mean"         = "Mother proximity\neigen-centrality"
+)
+
+maternal_vars <- emigrants_full %>%
+  select(all_of(names(maternal_label_map)))
+
+# Rename columns to the clean labels BEFORE computing correlations, so
+# the labels appear directly in the matrix/plot
+names(maternal_vars) <- maternal_label_map[names(maternal_vars)]
+
+cor_matrix <- cor(maternal_vars, use = "pairwise.complete.obs", method = "pearson")
+
+ggcorrplot::ggcorrplot(cor_matrix, type = "upper", lab = TRUE, lab_size = 3.5,
+           colors = c("#C62828", "white", "#1565C0"),
+           tl.cex = 11, tl.srt = 45) +
+  theme(plot.margin = margin(5, 5, 5, 5))
+
+# Pairwise correlation matrix, handling missing data per pair (not
+# requiring complete cases across all 7 variables at once, since sample
+# sizes vary a lot by variable in this project)
+cor_matrix <- cor(maternal_vars, use = "pairwise.complete.obs", method = "pearson")
+
+print(round(cor_matrix, 2))
+
+library(Hmisc)
+
+cor_results <- rcorr(as.matrix(maternal_vars), type = "pearson")
+cor_results$r  # correlation coefficients
+cor_results$P  # p-values
+cor_results$n  # sample size per pair (important given how much n varies here)
+
+```
+
+#Plot maternalmale ranks
+```{r}
+library(ggplot2)
+library(dplyr)
+library(RColorBrewer)
+
+# ── Data ──────────────────────────────────────────────────────────────
+# x = maternal rank, y = male rank one year post-dispersal
+# color = natal group (BirthGp), shape = immigration group (ImmigrationGp1)
+plot_data <- emigrants_full %>%
+  filter(!is.na(mother_avg_elo), !is.na(elo_one_year_male_male))
+
+# ggplot's default shape scale only has 6 distinct values before it
+# recycles/errors — expand it in case there are more than 6 immigration
+# groups (BD, NH, AK, KB, LT, CR, IF = up to 7 in your data)
+n_immig_groups <- n_distinct(plot_data$ImmigrationGp1)
+shape_values   <- c(16, 17, 15, 18, 8, 3, 4, 7, 9, 10, 11, 12)[seq_len(n_immig_groups)]
+
+# Muted/pastel palette for natal group — Set2 is muted and colorblind-safe,
+# with 8 distinct colors (RColorBrewer caps at 8 for qualitative palettes)
+n_natal_groups <- n_distinct(plot_data$BirthGp)
+natal_colors   <- brewer.pal(max(n_natal_groups, 3), "Set2")[seq_len(n_natal_groups)]
+
+p <- ggplot(plot_data, aes(x = mother_avg_elo, y = elo_one_year_male_male)) +
+  geom_point(aes(color = BirthGp, shape = ImmigrationGp1), size = 3, alpha = 0.85) +
+  geom_smooth(method = "lm", color = "black", se = TRUE, linewidth = 0.8) +
+  scale_shape_manual(values = shape_values) +
+  scale_color_manual(values = natal_colors) +
+  labs(
+    x     = "Maternal rank during the juvenile period",
+    y     = "Male rank one year post-dispersal",
+    color = "Natal group",
+    shape = "Immigration group"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid.minor = element_blank(),
+    legend.position  = "right"
+  )
+
+print(p)
+
+ggsave(
+  filename = file.path(data_dir, "maternal_vs_male_rank.png"),
+  plot = p, width = 8, height = 6, dpi = 300
+)
+
+# ── Variant: separate regression line per natal group instead of one
+#    overall line — uncomment if that's what you actually want ─────────
+# p_bygroup <- ggplot(plot_data, aes(x = mother_avg_elo, y = elo_one_year_male_male, color = BirthGp)) +
+#   geom_point(aes(shape = ImmigrationGp1), size = 3, alpha = 0.85) +
+#   geom_smooth(method = "lm", se = TRUE, linewidth = 0.8) +
+#   scale_shape_manual(values = shape_values) +
+#   labs(x = "Maternal rank (Elo)", y = "Male rank, one year post-dispersal (Elo)",
+#        color = "Natal group", shape = "Immigration group") +
+#   theme_minimal(base_size = 13)
+# print(p_bygroup)
+```
+
+```{r}
+adult_names <- sapply(mediator_specs_adult, `[[`, "name")
+
+scatter_data <- map_dfr(mediator_specs_juv, function(js) {
+  an <- sub("_juv$", "", js$name)
+  as_ <- mediator_specs_adult[[which(adult_names == an)]]
+  codes <- intersect(intersect(names(js$posteriors), names(as_$posteriors)),
+                     male_info$Code[!is.na(male_info$BirthGp) & !is.na(male_info$ImmGp)])
+  tibble(Code   = codes, metric = an,
+         juv    = sapply(codes, function(id) median(js$posteriors[[id]][[js$field]])),
+         post   = sapply(codes, function(id) median(as_$posteriors[[id]][[as_$field]]))) %>%
+    mutate(juv_z = as.numeric(scale(juv)), post_z = as.numeric(scale(post)))
+}) %>%
+  left_join(male_info %>% select(Code, ImmGp), by = "Code")
+
+# pooled population-level slope (model 1) with 95% band
+x_grid <- seq(-2.5, 2.5, length.out = 50)
+line_data <- map_dfr(unique(scatter_data$metric), function(an) {
+  s <- reg_m1$pooled[[paste(an, "1: base (all males)")]]
+  tibble(metric = an, x = x_grid,
+         y   = median(s) * x_grid,
+         lo  = sapply(x_grid, function(x) quantile(s * x, 0.025)),
+         hi  = sapply(x_grid, function(x) quantile(s * x, 0.975)))
+})
+
+facet_labels <- reg_m1$summary %>%
+  transmute(metric = post_dispersal_metric,
+            lab = sprintf("%s\nslope = %.2f [%.2f, %.2f]",
+                          label_map[post_dispersal_metric], slope_median, q025, q975))
+lab_vec <- label_map
+metric_order <- c("groom_in_degree", "groom_out_degree", "groom_in_strength",
+                  "groom_out_strength", "prox_strength", "prox_degree")
+scatter_data$metric <- factor(scatter_data$metric, levels = metric_order)
+line_data$metric    <- factor(line_data$metric,    levels = metric_order)
+
+p_scatter <- ggplot() +
+  geom_hline(yintercept = 0, colour = "grey85") +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_ribbon(data = line_data, aes(x = x, ymin = lo, ymax = hi), fill = "grey70", alpha = 0.4) +
+  geom_line(data = line_data, aes(x = x, y = y), linewidth = 0.8) +
+  geom_point(data = scatter_data, aes(x = juv_z, y = post_z, colour = ImmGp),
+             size = 2, alpha = 0.8) +
+  facet_wrap(~ metric, labeller = as_labeller(lab_vec)) +
+  coord_cartesian(xlim = c(-2.5, 2.5), ylim = c(-2.5, 3)) +
+  scale_colour_brewer(palette = "Set2") +
+  labs(x = "Juvenile metric (standardised)",
+       y = "Post-dispersal metric (standardised)",
+       colour = "Immigration group") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+
+print(p_scatter)
+
+ggsave(file.path(data_dir, "juvenile_vs_postdispersal_scatter.png"),
+       plot = p_scatter, width = 10, height = 6.5, dpi = 300)
+```
+
+

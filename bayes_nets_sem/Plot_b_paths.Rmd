@@ -1,0 +1,57 @@
+---
+title: "Plot_b_effects"
+author: "Alba Motes Rodrigo"
+date: "2026-09-28"
+output: html_document
+---
+```{r}
+library(ggplot2)
+library(dplyr)
+
+metric_label_map <- c(
+  "prox_strength"      = "Prox strength",
+  "prox_degree"        = "Prox degree",
+  "groom_out_strength" = "Groom out-strength",
+  "groom_in_strength"  = "Groom in-strength",
+  "groom_out_degree"   = "Groom out-degree",
+  "groom_in_degree"    = "Groom in-degree"
+)
+
+adult_b <- read.csv(file.path(data_dir, "rank_mediation_results_bayesian_joint.csv")) %>%
+  filter(grepl("^b ", path)) %>%
+  mutate(period = "Post-dispersal", metric = mediator)
+
+juv_b <- read.csv(file.path(data_dir, "juvenile_mediation_all_predictors_bayesian.csv")) %>%
+  filter(grepl("^b ", path), predictor == "Maternal rank") %>%
+  mutate(period = "Juvenile", metric = sub("_juv$", "", mediator))
+
+b_data <- bind_rows(adult_b, juv_b) %>%
+  mutate(
+    metric_label = factor(metric_label_map[metric],
+                          levels = rev(unname(metric_label_map))),   # proximity on top
+    period = factor(period, levels = c("Juvenile", "Post-dispersal")),
+    excludes_zero = sign(network_q025) == sign(network_q975),
+    direction = ifelse(estimate_mean > 0, "Positive", "Negative"),
+    ci_type = ifelse(excludes_zero, "solid", "dashed")
+  )
+
+ggplot(b_data, aes(x = metric_label, y = estimate_mean, color = direction)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_linerange(aes(ymin = network_q025, ymax = network_q975, linetype = ci_type),
+                 linewidth = 0.9) +
+  geom_point(size = 2.2) +
+  scale_linetype_identity() +
+  facet_wrap(~ period, ncol = 2) +              # same x-axis in both panels
+  scale_color_manual(values = c("Positive" = "#2E7D32", "Negative" = "#C62828"), name = NULL) +
+  coord_flip() +
+  labs(x = NULL, y = "Posterior mean and 95% network-draw range") +
+  theme_minimal(base_size = 17) +
+  theme(
+    strip.text = element_text(face = "plain"),
+    strip.background = element_rect(fill = "grey95", color = "grey40", linewidth = 0.5),
+    panel.border = element_rect(color = "grey40", fill = NA, linewidth = 0.5),
+    panel.spacing = unit(1, "lines"),
+    legend.position = "none"
+  )
+```
+

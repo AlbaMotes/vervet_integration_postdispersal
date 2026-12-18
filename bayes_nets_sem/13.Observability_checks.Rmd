@@ -1,0 +1,1088 @@
+---
+title: "13. Observability checks (response to Reviewer 3)"
+author: "Alba Motes Rodrigo"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Overview
+
+This script quantifies how much each male was observed (its
+visibility) and tests whether differences in visibility could explain variation in 
+network metrics and the mediation results.
+
+Ad libitum data record social events when observers see them, so the number
+of records per individual depends both on its behaviour and on how much it
+was watched. The grooming edge weights in this pipeline therefore use, as
+denominator, the number of days on which both individuals of a dyad were
+recorded in the ad libitum data (bison_groom_net_script.R), instead of the
+number of days with ad libitum data in the group (identical for every dyad,
+the original denominator). This script checks how much visibility still
+affects the results with this denominator, and compares it with the
+original one.
+
+# Visibility indices
+
+Two indices are calculated and kept separate, because the two data types
+record individuals differently: scans systematically record visible
+individuals within a timeframe, whatever it is doing, whereas ad libitum data focus on
+social events (affiliative and agonistic), including the grooming events
+used to build the grooming networks.
+
+- **scan visibility**: days on which the individual appears in a scan (as
+  the scanned animal or as a proximity / nearest-neighbour partner) / days
+  on which it was present (presence matrix) AND the group was scanned
+- **ad libitum visibility**: days on which the individual appears in the
+  ad libitum affiliative or agonistic data / days on which it was present
+  AND the group has ad libitum records
+
+A group-day counts as observed if it has at least one record of that data
+type (k = 1; other thresholds are tested in 3.1).
+
+Each index is calculated for three windows:
+
+- son, post-dispersal (immigration group, immigration to +365 days;
+  window of the post-dispersal networks and of male Elo)
+- son, pre-dispersal (natal group, DOB + 365 to dispersal; window of the
+  juvenile networks, scripts 8-9)
+- mother (natal group, son's DOB to juvenile_period_end; window of
+  maternal Elo and maternal investment)
+
+# Checks
+
+- 3.1 agreement between the two indices, and sensitivity to the
+      definition of an observed day
+- 3.2 pre-dispersal: visibility (son, mother) vs maternal characteristics
+      and juvenile network metrics
+- 3.3 post-dispersal: visibility vs network metrics and male rank;
+      number of agonistic interactions vs male rank
+- 3.4 post-dispersal mediation (maternal rank), with and without visibility
+- 3.5 juvenile mediation (maternal rank), with and without visibility
+- 3.5b post-dispersal and juvenile mediation for all five maternal
+       predictors, with and without visibility
+- 3.6 total effect of maternal rank on male rank, adjusted for the
+      mother's and the son's visibility
+- 3.7 male rank restricted to males with a minimum number of conflicts
+- 3.8 grooming strength with the original vs the ad libitum both-seen
+      denominator
+
+Network metrics enter 3.4-3.5b and 3.8 as posterior means (point
+estimates). The full draw-based models are in scripts 5 and 10; this script
+only tests whether adding visibility changes the estimates. Adjusting for
+visibility is conservative: well-connected individuals may genuinely be
+easier to see, and ad libitum visibility is partly made of the grooming
+records themselves, so adjusting grooming metrics for ad libitum visibility
+can remove part of a real effect. Scan visibility is the cleaner measure of
+observation effort.
+
+```{r setup, message=FALSE}
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(purrr)
+library(tibble)
+library(ggplot2)
+library(brms)
+library(posterior)
+
+data_dir     <- "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data"
+ivp_dir      <- "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/IVP_data"
+analyses_dir <- "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Analyses/bayes_nets_sem"
+
+adlib_sources <- c("adlib_affiliative", "adlib_agonistic")
+```
+
+# 1. Sightings table
+
+`build_sightings.R` builds the table (one row per individual, group, day
+and data source) and saves `sightings.rds`. Sourcing it here also recreates
+the intermediate objects (`scan_prep`, `aff_prep`, `ago_prep`,
+`sightings_raw`, ...) used by the diagnostics below.
+
+```{r sightings, message=FALSE}
+source(file.path(analyses_dir, "build_sightings.R"))
+
+emigrants_full <- read.csv(file.path(data_dir, "emigrants_full_merged.csv")) %>%
+  mutate(Code    = clean_id(Code),
+         Momcode = clean_id(Momcode),
+         across(any_of(c("DOB", "DateImmigration1", "DepartureNatalGp",
+                         "LastSeen1", "juvenile_period_end")), as.Date))
+
+# Juvenile network summaries (scripts 8 and 9)
+prox_juv_summary  <- read.csv(file.path(data_dir, "network_mets_prox_bayes_juvenile.csv"))
+groom_juv_summary <- read.csv(file.path(data_dir, "network_mets_groom_bayes_juvenile.csv"))
+
+# One table per data type, never combined
+sightings_by_type <- list(
+  scan  = sightings %>% filter(source == "scan"),
+  adlib = sightings %>% filter(source %in% adlib_sources)
+)
+
+# Days on which each group was observed with each data type
+obs_days_by_type <- list(
+  scan  = group_obs_days %>% filter(any_scan)  %>% select(group, date),
+  adlib = group_obs_days %>% filter(any_adlib) %>% select(group, date)
+)
+
+# Pre-split by group so the per-individual function below is fast
+presence_split <- split(presence_long[, c("date", "individual")], presence_long$group)
+sight_split    <- map(sightings_by_type, ~ split(.x[, c("date", "individual")], .x$group))
+obsdays_split  <- map(obs_days_by_type,  ~ split(.x$date, .x$group))
+```
+
+## 1b. Diagnostics
+
+```{r sightings-diagnostics-steps}
+set.seed(42)
+
+# ── 1. Row counts at each step, per source ──────────────────────────────
+# Expect: after_split >= nonempty_ids (cells with "a;b" become two rows);
+# distinct_ind_day <= after_split; after_presence_filter <= distinct_ind_day
+count_steps <- function(df, id_cols, label) {
+  long     <- df %>% mutate(across(all_of(id_cols), as.character)) %>%
+    pivot_longer(all_of(id_cols), names_to = "role", values_to = "individual")
+  nonempty <- long %>% filter(!is.na(individual), individual != "")
+  splitted <- nonempty %>% separate_rows(individual, sep = "[;,]") %>%
+    mutate(individual = clean_id(individual)) %>% filter(individual != "")
+  tibble(source = label, raw_rows = nrow(df), nonempty_ids = nrow(nonempty),
+         after_split = nrow(splitted),
+         distinct_ind_day = nrow(distinct(splitted, group, date, individual)))
+}
+
+bind_rows(count_steps(scan_prep, scan_id_cols, "scan"),
+          count_steps(aff_prep,  aff_id_cols,  "adlib_affiliative"),
+          count_steps(ago_prep,  ago_id_cols,  "adlib_agonistic")) %>%
+  left_join(count(sightings, source, name = "after_presence_filter"), by = "source") %>%
+  print(width = Inf)
+
+# ── 2. Missing dates / groups, and group labels after conversion ────────
+bind_rows(scan_prep %>% mutate(source = "scan"),
+          aff_prep  %>% mutate(source = "adlib_affiliative"),
+          ago_prep  %>% mutate(source = "adlib_agonistic")) %>%
+  as_tibble() %>%
+  mutate(group = if_else(is.na(group) | group == "", "<missing>", group)) %>%
+  count(source, group, na_date = is.na(date)) %>%
+  print(n = Inf)
+```
+
+```{r sightings-diagnostics-examples}
+# ── 3. Raw row -> sightings rows, for random examples ───────────────────
+trace_rows <- function(prep, id_cols, source_label, n = 3, multi_id_only = FALSE) {
+  pool <- prep %>% mutate(row_id = row_number())
+  if (multi_id_only) {
+    pool <- pool %>% filter(if_any(all_of(id_cols), ~ str_detect(as.character(.x), "[;,]")))
+    cat("\n", source_label, ":", nrow(pool), "rows with several IDs in one cell\n")
+  }
+  if (nrow(pool) == 0) return(invisible(NULL))
+  ex <- pool %>% slice_sample(n = min(n, nrow(pool)))
+  for (i in seq_len(nrow(ex))) {
+    ids <- clean_id(unlist(str_split(as.character(unlist(ex[i, id_cols])), "[;,]")))
+    cat("\n====", source_label, "- raw row", ex$row_id[i], "====\n")
+    print(as.data.frame(ex[i, c("date", "group", id_cols)]), row.names = FALSE)
+    cat("-- before presence filter:\n")
+    print(sightings_raw %>% filter(source == source_label, date == ex$date[i],
+                                   group == ex$group[i], individual %in% ids))
+    cat("-- after presence filter:\n")
+    print(sightings %>% filter(source == source_label, date == ex$date[i],
+                               group == ex$group[i], individual %in% ids))
+  }
+}
+
+trace_rows(scan_prep, scan_id_cols, "scan")
+trace_rows(scan_prep, scan_id_cols, "scan",              multi_id_only = TRUE)
+trace_rows(aff_prep,  aff_id_cols,  "adlib_affiliative", multi_id_only = TRUE)
+trace_rows(ago_prep,  ago_id_cols,  "adlib_agonistic",   multi_id_only = TRUE)
+```
+
+```{r sightings-diagnostics-presence}
+# ── 4. What the presence filter removed, and why ────────────────────────
+known_ids <- unique(presence_long$individual)
+
+dropped <- sightings_raw %>%
+  anti_join(sightings, by = c("group", "date", "individual", "source")) %>%
+  mutate(reason = case_when(
+    !group %in% names(group_presence_matrices) ~ "group has no presence matrix",
+    !individual %in% known_ids                 ~ "ID not in any presence matrix",
+    TRUE                                       ~ "known ID, not present in this group that day"))
+
+dropped %>% count(source, reason) %>% print()
+
+dropped %>% filter(reason == "ID not in any presence matrix") %>%
+  count(individual, sort = TRUE) %>% head(30) %>% print()
+```
+
+```{r sightings-diagnostics-plots, fig.width = 10, fig.height = 6}
+# ── 5. Days with data per month, per group and data type ────────────────
+imap_dfr(obs_days_by_type, ~ mutate(.x, type = .y)) %>%
+  mutate(month = lubridate::floor_date(date, "month")) %>%
+  count(group, type, month) %>%
+  ggplot(aes(month, n, colour = type)) +
+  geom_line(alpha = 0.8) +
+  facet_wrap(~ group, ncol = 2) +
+  labs(x = NULL, y = "Days with data per month", colour = NULL) +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+
+# ── 6. Proportion of present individuals recorded per observed day ──────
+seen_vs_present <- imap_dfr(sightings_by_type, function(s, type) {
+  s %>% distinct(group, date, individual) %>% count(group, date, name = "n_seen") %>%
+    mutate(type = type)
+}) %>%
+  left_join(presence_long %>% count(group, date, name = "n_present"), by = c("group", "date")) %>%
+  mutate(prop_seen = n_seen / n_present)
+
+cat("Days with more recorded than present (should be 0):",
+    sum(seen_vs_present$n_seen > seen_vs_present$n_present, na.rm = TRUE), "\n")
+
+ggplot(seen_vs_present, aes(prop_seen, fill = type)) +
+  geom_histogram(bins = 40, position = "identity", alpha = 0.6) +
+  facet_wrap(~ group) +
+  labs(x = "Proportion of present individuals recorded that day", y = "Days", fill = NULL) +
+  theme_minimal(base_size = 11)
+```
+
+# 2. Visibility indices
+
+```{r visibility-function}
+# For one individual in one group and window, separately for each data type:
+#   days_present        = days present according to the presence matrix
+#   days_available_<t>  = days present AND the group has records of type t
+#   seen_days_<t>       = days the individual appears in data of type t
+#   visibility_<t>      = seen_days_<t> / days_available_<t>   (0-1)
+compute_visibility <- function(id, grp, start, end) {
+  out <- tibble(days_present = NA_integer_,
+                days_available_scan = NA_integer_, seen_days_scan = NA_integer_,
+                visibility_scan = NA_real_,
+                days_available_adlib = NA_integer_, seen_days_adlib = NA_integer_,
+                visibility_adlib = NA_real_)
+
+  if (is.na(id) || id == "" || is.na(grp) || is.na(start) || is.na(end) ||
+      start >= end || !grp %in% names(presence_split)) return(out)
+
+  pres      <- presence_split[[grp]]
+  pres_days <- pres$date[pres$individual == id & pres$date >= start & pres$date <= end]
+  out$days_present <- length(pres_days)
+
+  for (type in c("scan", "adlib")) {
+    obs <- obsdays_split[[type]][[grp]]
+    if (is.null(obs)) next
+    avail <- pres_days[pres_days %in% obs]
+
+    s    <- sight_split[[type]][[grp]]
+    seen <- if (is.null(s)) 0L else
+      n_distinct(s$date[s$individual == id & s$date >= start & s$date <= end])
+
+    out[[paste0("days_available_", type)]] <- length(avail)
+    out[[paste0("seen_days_", type)]]      <- seen
+    out[[paste0("visibility_", type)]]     <- if (length(avail) > 0) seen / length(avail) else NA_real_
+  }
+  out
+}
+
+apply_visibility <- function(df, id_col, grp_col, start_col, end_col, prefix) {
+  out <- pmap_dfr(list(df[[id_col]], df[[grp_col]], df[[start_col]], df[[end_col]]),
+                  compute_visibility)
+  names(out) <- paste0(prefix, names(out))
+  bind_cols(df["Code"], out)
+}
+```
+
+```{r visibility-windows}
+# Windows identical to the rest of the pipeline:
+#   post: scripts 2, 3.2 and calculate_elo_ratings() (immigration to +365)
+#   juv:  scripts 8-10 (DOB + 365 to dispersal)
+#   mom:  calculate_mother_elo() and script 6 (DOB to juvenile_period_end)
+windows <- emigrants_full %>%
+  transmute(
+    Code, Momcode, BirthGp, ImmigrationGp1,
+    post_start = coalesce(DateImmigration1, DepartureNatalGp),
+    post_end   = post_start + 365,
+    juv_start  = DOB + 365,
+    juv_end    = coalesce(DateImmigration1, DepartureNatalGp),
+    mom_start  = DOB,
+    mom_end    = juvenile_period_end
+  ) %>%
+  mutate(juv_start = if_else(!is.na(juv_start) & !is.na(juv_end) & juv_start < juv_end,
+                             juv_start, as.Date(NA)))
+
+vis_post <- apply_visibility(windows, "Code",    "ImmigrationGp1", "post_start", "post_end", "post_")
+vis_juv  <- apply_visibility(windows, "Code",    "BirthGp",        "juv_start",  "juv_end",  "juv_")
+vis_mom  <- apply_visibility(windows, "Momcode", "BirthGp",        "mom_start",  "mom_end",  "mom_")
+```
+
+```{r agonistic-counts}
+# Agonistic interactions per individual and window (all partners, decided
+# or not). For male Elo, ConflictCountAfterImmig (AM-AM conflicts that
+# entered the Elo, script 1) is the more relevant count; it is already in
+# emigrants_full.
+agon <- newest_aggression_data %>%
+  transmute(date, group = to_code(group),
+            Aggressor = clean_id(Aggressor), Victim = clean_id(Victim)) %>%
+  filter(!is.na(date), Aggressor != "", Victim != "",
+         !str_detect(Aggressor, ";"), !str_detect(Victim, ";"), Aggressor != Victim)
+
+agon_split <- split(agon, agon$group)
+
+count_agonistic <- function(id, grp, start, end) {
+  if (is.na(id) || id == "" || is.na(grp) || is.na(start) || is.na(end) ||
+      !grp %in% names(agon_split)) return(NA_integer_)
+  a <- agon_split[[grp]]
+  sum(a$date >= start & a$date <= end & (a$Aggressor == id | a$Victim == id))
+}
+
+agon_counts <- windows %>%
+  transmute(
+    Code,
+    post_n_agonistic = pmap_int(list(Code,    ImmigrationGp1, post_start, post_end), count_agonistic),
+    mom_n_agonistic  = pmap_int(list(Momcode, BirthGp,        mom_start,  mom_end),  count_agonistic)
+  )
+```
+
+```{r merge-visibility}
+obs_index <- windows %>%
+  select(Code) %>%
+  left_join(vis_post, by = "Code") %>%
+  left_join(vis_juv,  by = "Code") %>%
+  left_join(vis_mom,  by = "Code") %>%
+  left_join(agon_counts, by = "Code")
+
+write.csv(obs_index, file.path(data_dir, "observability_index.csv"), row.names = FALSE)
+
+# Visibility columns used in all checks below
+vis_cols <- list(
+  post = c(scan = "post_visibility_scan", adlib = "post_visibility_adlib"),
+  juv  = c(scan = "juv_visibility_scan",  adlib = "juv_visibility_adlib"),
+  mom  = c(scan = "mom_visibility_scan",  adlib = "mom_visibility_adlib")
+)
+```
+
+# 3. Checks
+
+```{r analysis-data}
+# Post-dispersal observation weight, as in script 5
+emigrants_full <- emigrants_full %>%
+  mutate(
+    start_date_effective = coalesce(DateImmigration1, DepartureNatalGp),
+    window_end    = start_date_effective + 365,
+    effective_end = if_else(!is.na(LastSeen1) & LastSeen1 < window_end, LastSeen1, window_end),
+    days_present_first_year = pmin(as.numeric(effective_end - start_date_effective), 365),
+    obs_weight = days_present_first_year / 365
+  )
+
+check_data <- emigrants_full %>%
+  left_join(obs_index, by = "Code") %>%
+  left_join(prox_juv_summary %>% transmute(Code = clean_id(Code),
+                                           prox_strength_juv = strength_mean,
+                                           prox_degree_juv   = degree_mean),
+            by = "Code") %>%
+  left_join(groom_juv_summary %>% transmute(Code = clean_id(Code),
+                                            groom_in_strength_juv  = in_strength_mean,
+                                            groom_out_strength_juv = out_strength_mean,
+                                            groom_in_degree_juv    = in_degree_mean,
+                                            groom_out_degree_juv   = out_degree_mean),
+            by = "Code")
+
+# Sample used in the maternal rank mediation (script 5)
+analysis_sample <- check_data %>%
+  filter(!is.na(mother_avg_elo), !is.na(elo_one_year_male_male),
+         !is.na(strength_mean), !is.na(out_strength_mean), !is.na(obs_weight))
+cat("Mediation sample (script 5):", nrow(analysis_sample), "\n")
+
+# Visibility within the analysis sample (for the supplement text)
+analysis_sample %>%
+  select(all_of(unlist(vis_cols))) %>%
+  summary()
+```
+
+```{r check-helpers}
+# Standardised slope of y on x from a simple brms regression (compiled
+# once, then reused with update()), plus a Spearman correlation. With both
+# variables standardised the slope is close to Pearson's r.
+fit_generic_xy <- NULL
+
+fit_xy <- function(data, y, x, sample_label, log_x = FALSE) {
+  d <- tibble(y = data[[y]], x = data[[x]]) %>%
+    filter(is.finite(y), is.finite(x))
+  if (log_x) d <- d %>% mutate(x = log1p(x))
+
+  out <- tibble(sample = sample_label, y = y, x = x, n = nrow(d),
+                estimate = NA_real_, q025 = NA_real_, q975 = NA_real_, pd = NA_real_,
+                spearman_rho = NA_real_, spearman_p = NA_real_)
+  if (nrow(d) < 10 || sd(d$x) == 0 || sd(d$y) == 0) return(out)
+
+  d <- d %>% mutate(y = as.numeric(scale(y)), x = as.numeric(scale(x)))
+
+  if (is.null(fit_generic_xy)) {
+    fit_generic_xy <<- brm(y ~ x, data = d, family = gaussian(),
+                           chains = 2, iter = 2000, warmup = 1000, seed = 1,
+                           refresh = 0, silent = 2)
+    fit <- fit_generic_xy
+  } else {
+    fit <- update(fit_generic_xy, newdata = d, recompile = FALSE, seed = 1,
+                  refresh = 0, silent = 2)
+  }
+
+  b  <- as_draws_df(fit)$b_x
+  sp <- suppressWarnings(cor.test(d$x, d$y, method = "spearman", exact = FALSE))
+
+  out %>% mutate(estimate = mean(b),
+                 q025 = quantile(b, 0.025), q975 = quantile(b, 0.975),
+                 pd = max(mean(b > 0), mean(b < 0)),
+                 spearman_rho = unname(sp$estimate), spearman_p = sp$p.value)
+}
+
+# Every y-x combination, in the mediation sample and in all males with data
+run_checks <- function(ys, xs, log_x = FALSE) {
+  expand_grid(y = ys, x = xs) %>%
+    filter(y %in% names(check_data), x %in% names(check_data)) %>%
+    pmap_dfr(function(y, x) bind_rows(
+      fit_xy(analysis_sample, y, x, "mediation sample", log_x),
+      fit_xy(check_data,      y, x, "all males",        log_x)
+    ))
+}
+```
+
+## 3.1 Agreement between indices, and the definition of an observed day
+
+The two indices are kept separate; this only reports how similar they are.
+Then, for each index separately, how much it changes when an "observed day"
+requires at least `k` records of that data type in the group (default:
+k = 1).
+
+```{r check-sources}
+index_agreement <- imap_dfr(vis_cols, function(cols, window) {
+  d <- obs_index %>% select(a = all_of(cols[["scan"]]), b = all_of(cols[["adlib"]])) %>%
+    filter(is.finite(a), is.finite(b))
+  tibble(window = window, n = nrow(d),
+         spearman_rho_scan_vs_adlib = cor(d$a, d$b, method = "spearman"))
+})
+print(index_agreement)
+
+# Records per group-day, per data type
+day_effort <- list(
+  scan  = scan_prep %>% filter(!is.na(date), !is.na(group)) %>%
+            count(group, date, name = "n_records"),
+  adlib = bind_rows(aff_prep %>% select(date, group), ago_prep %>% select(date, group)) %>%
+            filter(!is.na(date), !is.na(group)) %>% count(group, date, name = "n_records")
+)
+map(day_effort, ~ summary(.x$n_records))
+
+obsdays_split_original <- obsdays_split
+
+vis_with_threshold <- function(type, k) {
+  good_days <- day_effort[[type]] %>% filter(n_records >= k)
+  obsdays_split[[type]] <<- obs_days_by_type[[type]] %>%
+    semi_join(good_days, by = c("group", "date")) %>%
+    { split(.$date, .$group) }
+  res <- apply_visibility(windows, "Code", "ImmigrationGp1", "post_start", "post_end", "post_") %>%
+    transmute(Code, !!paste0(type, "_k", k) := .data[[paste0("post_visibility_", type)]])
+  obsdays_split <<- obsdays_split_original
+  res
+}
+
+day_thresholds <- list(scan = c(1, 10, 20, 40), adlib = c(1, 5, 10, 20))   # adjust after the summaries
+
+observed_day_sensitivity <- imap(day_thresholds, function(ks, type) {
+  reduce(map(ks, ~ vis_with_threshold(type, .x)), left_join, by = "Code") %>%
+    filter(Code %in% analysis_sample$Code) %>%
+    select(-Code) %>%
+    cor(use = "pairwise.complete.obs", method = "spearman") %>%
+    round(2)
+})
+print(observed_day_sensitivity)
+```
+
+## 3.2 Pre-dispersal
+
+```{r check-pre}
+maternal_vars <- c("mother_avg_elo", "mom_groom_proportion", "mom_prox_proportion",
+                   "mom_groom_eigen_mean", "mom_prox_eigen_mean")
+
+juvenile_metrics <- c("prox_strength_juv", "prox_degree_juv",
+                      "groom_in_strength_juv", "groom_out_strength_juv",
+                      "groom_in_degree_juv", "groom_out_degree_juv")
+
+pre_maternal <- run_checks(ys = c(unname(vis_cols$juv), unname(vis_cols$mom), "mom_n_agonistic"),
+                           xs = maternal_vars)
+
+pre_juvenile_networks <- run_checks(ys = juvenile_metrics, xs = unname(vis_cols$juv))
+
+print(as.data.frame(pre_maternal), row.names = FALSE)
+print(as.data.frame(pre_juvenile_networks), row.names = FALSE)
+```
+
+## 3.3 Post-dispersal
+
+```{r check-post}
+post_networks_rank <- run_checks(
+  ys = c("strength_mean", "degree_mean",            # proximity
+         "in_strength_mean", "out_strength_mean",   # grooming
+         "in_degree_mean", "out_degree_mean",
+         "elo_one_year_male_male"),
+  xs = unname(vis_cols$post))
+
+post_conflicts_rank <- run_checks(ys = "elo_one_year_male_male",
+                                  xs = c("ConflictCountAfterImmig", "post_n_agonistic"),
+                                  log_x = TRUE)
+
+print(as.data.frame(post_networks_rank), row.names = FALSE)
+print(as.data.frame(post_conflicts_rank), row.names = FALSE)
+```
+
+```{r plot-visibility, fig.width = 10, fig.height = 6}
+vis_names <- unname(unlist(vis_cols))
+
+plot_long <- check_data %>%
+  select(Code, mother_avg_elo, all_of(vis_names)) %>%
+  pivot_longer(all_of(vis_names), names_to = "index", values_to = "visibility") %>%
+  mutate(window = case_when(str_starts(index, "post") ~ "Son, post-dispersal",
+                            str_starts(index, "juv")  ~ "Son, pre-dispersal",
+                            TRUE                      ~ "Mother"),
+         type   = if_else(str_ends(index, "scan"), "Scans", "Ad libitum")) %>%
+  filter(!is.na(mother_avg_elo), !is.na(visibility))
+ggplot(plot_long, aes(mother_avg_elo, visibility)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, colour = "black", linewidth = 0.7) +
+  facet_grid(type ~ window) +
+  labs(x = "Maternal rank (Elo)", y = "Visibility (days recorded / days available)") +
+  theme_minimal(base_size = 12)
+
+ggsave(file.path(data_dir, "visibility_vs_maternal_rank.png"), width = 10, height = 6, dpi = 300)
+```
+
+## 3.4-3.5 Mediation with and without visibility
+
+Same joint model as scripts 5 and 10, fitted on posterior means:
+
+- `base`: as in the main analysis
+- `+ scan visibility` / `+ ad lib visibility`: the son's visibility in the
+  window of the mediator (post-dispersal for 3.4, pre-dispersal for 3.5)
+  added to the mean of both equations. One index at a time, never both.
+  Conservative: central, high-ranking males may genuinely be easier to see,
+  so this can remove part of a real effect.
+
+If a, b, c' and the indirect effect are similar across models, visibility
+does not explain the results.
+
+```{r mediation-setup}
+med_base <- bf(mediator_z ~ maternal_elo_z,         sigma ~ obs_weight) +
+            bf(male_elo_z ~ mediator_z + maternal_elo_z,         sigma ~ obs_weight) +
+            set_rescor(FALSE)
+med_vis  <- bf(mediator_z ~ maternal_elo_z + vis_z, sigma ~ obs_weight) +
+            bf(male_elo_z ~ mediator_z + maternal_elo_z + vis_z, sigma ~ obs_weight) +
+            set_rescor(FALSE)
+med_formulas <- list(base = med_base, vis = med_vis)
+
+compiled <- list()
+
+# vis_col = NULL fits the base model; otherwise the + visibility model.
+# The sample is the same in both (males with both visibility indices), so
+# models are directly comparable.
+fit_mediation <- function(data, mediator_col, mediator_label, vis_col, weight_col,
+                          window_label, all_vis_cols) {
+  d <- data %>%
+    filter(is.finite(.data[[mediator_col]]), is.finite(.data[[weight_col]]),
+           if_all(all_of(all_vis_cols), is.finite),
+           !is.na(mother_avg_elo), !is.na(elo_one_year_male_male)) %>%
+    mutate(mediator_z     = as.numeric(scale(.data[[mediator_col]])),
+           maternal_elo_z = as.numeric(scale(mother_avg_elo)),
+           male_elo_z     = as.numeric(scale(elo_one_year_male_male)),
+           obs_weight     = .data[[weight_col]],
+           vis_z          = if (is.null(vis_col)) 0 else as.numeric(scale(.data[[vis_col]])))
+  if (nrow(d) < 10) return(NULL)
+
+  key         <- if (is.null(vis_col)) "base" else "vis"
+  model_label <- if (is.null(vis_col)) "base" else
+    if (str_ends(vis_col, "scan")) "+ scan visibility" else "+ ad lib visibility"
+
+  if (is.null(compiled[[key]])) {
+    compiled[[key]] <<- brm(med_formulas[[key]], data = d, family = gaussian(),
+                            chains = 4, iter = 3000, warmup = 1000, seed = 1,
+                            refresh = 0, silent = 2, control = list(adapt_delta = 0.95))
+    fit <- compiled[[key]]
+  } else {
+    fit <- update(compiled[[key]], newdata = d, recompile = FALSE, seed = 1,
+                  refresh = 0, silent = 2)
+  }
+
+  p <- as_draws_df(fit)
+  paths <- list(a        = p$b_mediatorz_maternal_elo_z,
+                b        = p$b_maleeloz_mediator_z,
+                c_prime  = p$b_maleeloz_maternal_elo_z,
+                indirect = p$b_mediatorz_maternal_elo_z * p$b_maleeloz_mediator_z)
+
+  imap_dfr(paths, function(v, nm) tibble(
+    window = window_label, mediator = mediator_label, model = model_label,
+    n = nrow(d), path = nm,
+    estimate = mean(v), q025 = quantile(v, 0.025), q975 = quantile(v, 0.975),
+    pd = max(mean(v > 0), mean(v < 0))
+  )) %>%
+    mutate(max_rhat = max(summarise_draws(p)$rhat, na.rm = TRUE))
+}
+
+# Base model + one model per visibility index
+run_mediation_set <- function(data, mediators, vis, weight_col, window_label) {
+  imap_dfr(mediators, function(col, lab) bind_rows(
+    fit_mediation(data, col, lab, NULL,              weight_col, window_label, unname(vis)),
+    fit_mediation(data, col, lab, vis[["scan"]],     weight_col, window_label, unname(vis)),
+    fit_mediation(data, col, lab, vis[["adlib"]],    weight_col, window_label, unname(vis))
+  ))
+}
+```
+
+```{r mediation-post}
+# 3.4 Post-dispersal mediators (as script 5); obs_weight as in script 5
+post_mediators <- c(prox_strength      = "strength_mean",
+                    prox_degree        = "degree_mean",
+                    groom_in_strength  = "in_strength_mean",
+                    groom_out_strength = "out_strength_mean",
+                    groom_in_degree    = "in_degree_mean",
+                    groom_out_degree   = "out_degree_mean")
+
+mediation_post <- run_mediation_set(analysis_sample, post_mediators, vis_cols$post,
+                                    "obs_weight", "post-dispersal")
+```
+
+```{r mediation-juv}
+# 3.5 Juvenile mediators (as script 10). Script 10 uses juvenile_obs_weight
+# = days present in the juvenile window, standardised; juv_days_present is
+# the same quantity.
+juv_sample <- check_data %>%
+  filter(!is.na(mother_avg_elo), !is.na(elo_one_year_male_male), !is.na(juv_days_present)) %>%
+  mutate(juv_obs_weight_z = as.numeric(scale(juv_days_present)))
+
+mediation_juv <- run_mediation_set(juv_sample, setNames(juvenile_metrics, juvenile_metrics),
+                                   vis_cols$juv, "juv_obs_weight_z", "pre-dispersal")
+
+mediation_sensitivity <- bind_rows(mediation_post, mediation_juv)
+
+mediation_sensitivity %>%
+  mutate(across(c(estimate, q025, q975), ~ round(.x, 3)), pd = round(pd, 3)) %>%
+  arrange(window, mediator, path, model) %>%
+  as.data.frame() %>%
+  print(row.names = FALSE)
+```
+
+
+## 3.5b Mediation with and without visibility, all maternal predictors
+
+Same models as 3.4–3.5, run for each maternal predictor (as in scripts 5 and
+10). The predictor is passed in as `maternal_elo_z` so the compiled models
+are reused; the label column records which predictor it is. Each sample
+requires the predictor, male rank and the observation weight; in each fit,
+base and visibility models use the same males (those with both visibility
+indices).
+
+```{r mediation-all-predictors}
+
+maternal_predictors <- c("Maternal rank"                     = "mother_avg_elo",
+                         "Maternal grooming investment"      = "mom_groom_proportion",
+                         "Maternal proximity investment"     = "mom_prox_proportion",
+                         "Mother grooming eigen-centrality"  = "mom_groom_eigen_mean",
+                         "Mother proximity eigen-centrality" = "mom_prox_eigen_mean")
+
+# Generalised version of fit_mediation(): any predictor column
+fit_mediation_pred <- function(data, predictor_col, predictor_label,
+                               mediator_col, mediator_label, vis_col, weight_col,
+                               window_label, all_vis_cols) {
+  d <- data %>%
+    filter(is.finite(.data[[predictor_col]]), is.finite(.data[[mediator_col]]),
+           is.finite(.data[[weight_col]]), is.finite(elo_one_year_male_male),
+           if_all(all_of(all_vis_cols), is.finite)) %>%
+    mutate(mediator_z     = as.numeric(scale(.data[[mediator_col]])),
+           maternal_elo_z = as.numeric(scale(.data[[predictor_col]])),   # = predictor
+           male_elo_z     = as.numeric(scale(elo_one_year_male_male)),
+           obs_weight     = .data[[weight_col]],
+           vis_z          = if (is.null(vis_col)) 0 else as.numeric(scale(.data[[vis_col]])))
+  if (nrow(d) < 10) return(NULL)
+
+  key         <- if (is.null(vis_col)) "base" else "vis"
+  model_label <- if (is.null(vis_col)) "base" else
+    if (str_ends(vis_col, "scan")) "+ scan visibility" else "+ ad lib visibility"
+
+  fit <- if (is.null(compiled[[key]])) {
+    compiled[[key]] <<- brm(med_formulas[[key]], data = d, family = gaussian(),
+                            chains = 4, iter = 3000, warmup = 1000, seed = 1,
+                            refresh = 0, silent = 2, control = list(adapt_delta = 0.95))
+  } else {
+    update(compiled[[key]], newdata = d, recompile = FALSE, seed = 1,
+           refresh = 0, silent = 2)
+  }
+
+  p <- as_draws_df(fit)
+  paths <- list(a        = p$b_mediatorz_maternal_elo_z,
+                b        = p$b_maleeloz_mediator_z,
+                c_prime  = p$b_maleeloz_maternal_elo_z,
+                indirect = p$b_mediatorz_maternal_elo_z * p$b_maleeloz_mediator_z)
+
+  np <- nuts_params(fit)
+  imap_dfr(paths, function(v, nm) tibble(
+    predictor = predictor_label, window = window_label, mediator = mediator_label,
+    model = model_label, n = nrow(d), path = nm,
+    estimate = mean(v), q025 = quantile(v, 0.025), q975 = quantile(v, 0.975),
+    pd = max(mean(v > 0), mean(v < 0))
+  )) %>%
+    mutate(max_rhat    = max(summarise_draws(p)$rhat, na.rm = TRUE),
+           divergences = sum(np$Value[np$Parameter == "divergent__"]))
+}
+
+run_all_predictors <- function(data, mediators, vis, weight_col, window_label) {
+  imap_dfr(maternal_predictors, function(pcol, plab) {
+    cat("\n>>>", window_label, "|", plab, "\n")
+    imap_dfr(mediators, function(mcol, mlab) {
+      cat("   ", mlab, "\n")
+      bind_rows(
+        fit_mediation_pred(data, pcol, plab, mcol, mlab, NULL,           weight_col, window_label, unname(vis)),
+        fit_mediation_pred(data, pcol, plab, mcol, mlab, vis[["scan"]],  weight_col, window_label, unname(vis)),
+        fit_mediation_pred(data, pcol, plab, mcol, mlab, vis[["adlib"]], weight_col, window_label, unname(vis))
+      )
+    })
+  })
+}
+
+# Post-dispersal sample: as in script 5 (all post-dispersal mediators available)
+post_sample_all <- check_data %>%
+  filter(!is.na(elo_one_year_male_male), !is.na(obs_weight),
+         if_all(all_of(unname(post_mediators)), ~ !is.na(.x)))
+
+# Juvenile sample: as in script 10
+juv_sample_all <- check_data %>%
+  filter(!is.na(elo_one_year_male_male), !is.na(juv_days_present)) %>%
+  mutate(juv_obs_weight_z = as.numeric(scale(juv_days_present)))
+
+mediation_all_post <- run_all_predictors(post_sample_all, post_mediators, vis_cols$post,
+                                         "obs_weight", "post-dispersal")
+mediation_all_juv  <- run_all_predictors(juv_sample_all, setNames(juvenile_metrics, juvenile_metrics),
+                                         vis_cols$juv, "juv_obs_weight_z", "pre-dispersal")
+
+mediation_all <- bind_rows(mediation_all_post, mediation_all_juv)
+
+write.csv(mediation_all,
+          file.path(data_dir, "mediation_visibility_sensitivity_all_predictors.csv"),
+          row.names = FALSE)
+```
+
+```{r mediation-all-summary}
+# Every path credible in at least one model, with its estimate in all three
+# models side by side
+flag <- mediation_all %>%
+  mutate(credible = q025 > 0 | q975 < 0,
+         est = sprintf("%.2f [%.2f, %.2f]%s", estimate, q025, q975, ifelse(credible, " *", "")))
+
+flag %>%
+  group_by(predictor, window, mediator, path) %>%
+  filter(any(credible)) %>%
+  ungroup() %>%
+  select(predictor, window, mediator, path, n, model, est) %>%
+  pivot_wider(names_from = model, values_from = est) %>%
+  arrange(window, predictor, mediator, path) %>%
+  as.data.frame() %>%
+  print(row.names = FALSE)
+
+# Convergence
+mediation_all %>%
+  distinct(predictor, window, mediator, model, max_rhat, divergences) %>%
+  summarise(max_rhat = max(max_rhat), fits_with_divergences = sum(divergences > 0), n_fits = n())
+```
+```
+
+## 3.6 Total effect of maternal rank, adjusted for visibility
+
+Does the effect of maternal rank on the son's rank hold when the mother's
+and the son's visibility are included? Scan and ad libitum indices are
+added in separate models.
+
+```{r total-effect}
+d_tot <- analysis_sample %>%
+  filter(if_all(all_of(c(unname(vis_cols$mom), unname(vis_cols$post))), is.finite)) %>%
+  mutate(across(c(elo_one_year_male_male, mother_avg_elo,
+                  all_of(unname(vis_cols$mom)), all_of(unname(vis_cols$post))),
+                ~ as.numeric(scale(.x))))
+
+fit_tot_base <- brm(elo_one_year_male_male ~ mother_avg_elo, data = d_tot,
+                    chains = 4, iter = 3000, warmup = 1000, seed = 1, refresh = 0, silent = 2)
+
+add_terms <- list(
+  "base"                                = NULL,
+  "+ mother visibility (scans)"         = "mom_visibility_scan",
+  "+ mother visibility (ad lib)"        = "mom_visibility_adlib",
+  "+ mother and son visibility (scans)" = c("mom_visibility_scan",  "post_visibility_scan"),
+  "+ mother and son visibility (ad lib)"= c("mom_visibility_adlib", "post_visibility_adlib")
+)
+
+total_effect <- imap_dfr(add_terms, function(terms, nm) {
+  fit <- if (is.null(terms)) fit_tot_base else
+    update(fit_tot_base,
+           formula. = as.formula(paste("~ . +", paste(terms, collapse = " + "))),
+           newdata = d_tot, seed = 1, refresh = 0, silent = 2)
+  b <- as_draws_df(fit)$b_mother_avg_elo
+  tibble(model = nm, n = nrow(d_tot), estimate = mean(b),
+         q025 = quantile(b, 0.025), q975 = quantile(b, 0.975),
+         pd = max(mean(b > 0), mean(b < 0)))
+})
+print(total_effect)
+```
+
+## 3.7 Male rank restricted to well-observed males
+
+Elo ratings estimated from few interactions stay close to the starting
+value. Effect of maternal rank on male rank, restricted to males with at
+least `k` AM-AM conflicts in the year after immigration.
+
+```{r rank-threshold}
+thresholds <- c(0, 5, 10, 20)
+
+rank_threshold <- map_dfr(thresholds, function(k) {
+  d <- check_data %>%
+    filter(!is.na(mother_avg_elo), !is.na(elo_one_year_male_male),
+           ConflictCountAfterImmig >= k)
+  fit_xy(d, "elo_one_year_male_male", "mother_avg_elo",
+         sample_label = paste0(">= ", k, " AM-AM conflicts"))
+})
+
+print(as.data.frame(rank_threshold), row.names = FALSE)
+```
+
+## 3.8 Grooming denominator: old vs ad libitum both-seen
+
+Post-dispersal grooming in- and out-strength as analytic posterior means
+(sum of (0.1 + event) / (0.2 + duration) over the male's dyads), so no
+network draws are needed:
+
+- `old`: duration = days with affiliative data in the group (identical
+  for every dyad; the version in the submitted manuscript)
+- `adlib`: duration = days both individuals appear in the ad libitum data
+  (the new denominator, bison_groom_net_script.R)
+
+```{r groom-denominator-versions}
+grooming_data <- read.csv(file.path(data_dir, "grooming_data2010_2025.csv"), stringsAsFactors = FALSE) %>%
+  mutate(date = as.Date(date),
+         idindividual1 = clean_id(idindividual1),
+         idindividual2 = clean_id(idindividual2),
+         group_Abbreviation = if ("group_Abbreviation" %in% names(.)) group_Abbreviation else to_code(group)) %>%
+  separate_rows(idindividual1, sep = "[;,]") %>%      # "a;b" cells -> one dyad per individual
+  separate_rows(idindividual2, sep = "[;,]") %>%
+  mutate(idindividual1 = trimws(idindividual1), idindividual2 = trimws(idindividual2)) %>%
+  filter(!is.na(date), idindividual1 != "", idindividual2 != "", idindividual1 != idindividual2)
+
+groom_split <- split(grooming_data[, c("date", "idindividual1", "idindividual2")],
+                     grooming_data$group_Abbreviation)
+
+# Old denominator: days with affiliative records in the group
+aff_days_split <- aff_prep %>% filter(!is.na(date)) %>% distinct(group, date) %>%
+  { split(.$date, .$group) }
+
+# New denominator: ad libitum seen days, before the presence filter
+# (identical to load_seen_days() in both_seen_helpers.R)
+seen_adlib <- sightings_raw %>% filter(source %in% adlib_sources) %>%
+  { lapply(split(., .$group), function(g)
+      lapply(split(as.numeric(g$date), g$individual), function(x) sort(unique(x)))) }
+
+beta_mean <- function(event, duration) (0.1 + event) / (0.2 + duration)
+
+groom_strength_versions <- function(id, grp, start, end) {
+  na_out <- tibble(days_observed_old = NA_integer_,
+                   in_old = NA_real_, out_old = NA_real_,
+                   in_adlib = NA_real_, out_adlib = NA_real_,
+                   capped_adlib = NA_integer_)
+  if (is.na(id) || is.na(grp) || is.na(start) || is.na(end) ||
+      !grp %in% names(groom_split) || !grp %in% names(aff_days_split) ||
+      !grp %in% names(seen_adlib)) return(na_out)
+
+  aff_days <- aff_days_split[[grp]]
+  dobs <- sum(aff_days >= start & aff_days <= end)
+
+  gg <- groom_split[[grp]]
+  gg <- gg[gg$date >= start & gg$date <= end &
+             (gg$idindividual1 == id | gg$idindividual2 == id), ]
+  if (dobs == 0 || nrow(gg) == 0) return(na_out)
+
+  dy <- gg %>%
+    mutate(direction = if_else(idindividual1 == id, "out", "in"),
+           partner   = if_else(direction == "out", idindividual2, idindividual1)) %>%
+    group_by(direction, partner) %>%
+    summarise(event = n_distinct(date), .groups = "drop")
+
+  sg <- seen_adlib[[grp]]
+  s_num <- as.numeric(start); e_num <- as.numeric(end)
+  w  <- function(x) { v <- sg[[x]]; if (is.null(v)) numeric(0) else v[v >= s_num & v <= e_num] }
+  fw <- w(id)
+  dur_adlib <- vapply(dy$partner, function(p) length(intersect(fw, w(p))), integer(1))
+
+  strength <- function(dir, dur) {
+    k <- dy$direction == dir
+    sum(beta_mean(dy$event[k], pmax(dur[k], dy$event[k])))
+  }
+
+  tibble(days_observed_old = dobs,
+         in_old    = strength("in",  rep(dobs, nrow(dy))),
+         out_old   = strength("out", rep(dobs, nrow(dy))),
+         in_adlib  = strength("in",  dur_adlib),
+         out_adlib = strength("out", dur_adlib),
+         capped_adlib = sum(dy$event > dur_adlib))   # should be 0
+}
+
+groom_versions <- windows %>%
+  select(Code, ImmigrationGp1, post_start, post_end) %>%
+  mutate(res = pmap(list(Code, ImmigrationGp1, post_start, post_end), groom_strength_versions)) %>%
+  unnest(res) %>%
+  select(-ImmigrationGp1, -post_start, -post_end)
+
+cat("Dyads where event > both-seen days (should be 0):",
+    sum(groom_versions$capped_adlib, na.rm = TRUE), "\n")
+
+# Validation: the version currently in emigrants_full (old until the
+# grooming networks are rerun, then adlib) should match one column at ~1
+groom_versions %>%
+  inner_join(emigrants_full %>% select(Code, in_strength_mean, out_strength_mean), by = "Code") %>%
+  summarise(r_in_old    = cor(in_old,    in_strength_mean,  use = "complete.obs"),
+            r_in_adlib  = cor(in_adlib,  in_strength_mean,  use = "complete.obs"),
+            r_out_old   = cor(out_old,   out_strength_mean, use = "complete.obs"),
+            r_out_adlib = cor(out_adlib, out_strength_mean, use = "complete.obs")) %>%
+  print()
+```
+
+```{r groom-denominator-compare}
+check_data      <- check_data      %>% left_join(groom_versions, by = "Code")
+analysis_sample <- analysis_sample %>% left_join(groom_versions, by = "Code")
+
+version_cols <- c(groom_in_old = "in_old", groom_in_adlib = "in_adlib",
+                  groom_out_old = "out_old", groom_out_adlib = "out_adlib")
+
+# (a) Agreement between versions
+version_agreement <- list(
+  all_males        = check_data      %>% select(all_of(unname(version_cols))),
+  mediation_sample = analysis_sample %>% select(all_of(unname(version_cols)))
+) %>%
+  map(~ round(cor(.x, use = "pairwise.complete.obs", method = "spearman"), 2))
+print(version_agreement)
+
+# (b) How strongly each version depends on the male's visibility
+version_visibility <- run_checks(ys = unname(version_cols), xs = unname(vis_cols$post))
+print(as.data.frame(version_visibility %>% select(sample, y, x, n, estimate, q025, q975)),
+      row.names = FALSE)
+
+# (c) Mediation for each version: base, + scan visibility, + ad lib visibility
+mediation_versions <- run_mediation_set(analysis_sample, version_cols, vis_cols$post,
+                                        "obs_weight", "post-dispersal")
+
+mediation_versions %>%
+  select(mediator, path, model, estimate, q025, q975, pd) %>%
+  mutate(across(c(estimate, q025, q975, pd), ~ round(.x, 3))) %>%
+  arrange(mediator, path, model) %>%
+  as.data.frame() %>%
+  print(row.names = FALSE)
+```
+
+
+Overall: No evidence of mediation through grooming, and the results don't depend on visibility once the ad libitum denominator is used.
+
+# Save
+
+```{r save}
+checks_all <- bind_rows(
+  pre_maternal          %>% mutate(check = "3.2 pre-dispersal: visibility vs maternal characteristics"),
+  pre_juvenile_networks %>% mutate(check = "3.2 pre-dispersal: juvenile networks vs visibility"),
+  post_networks_rank    %>% mutate(check = "3.3 post-dispersal: networks / rank vs visibility"),
+  post_conflicts_rank   %>% mutate(check = "3.3 post-dispersal: rank vs n conflicts (log)"),
+  rank_threshold        %>% mutate(check = "3.7 maternal -> male rank by conflict threshold"),
+  version_visibility    %>% mutate(check = "3.8 grooming denominator versions vs visibility")
+)
+
+write.csv(checks_all,            file.path(data_dir, "observability_checks_results.csv"),     row.names = FALSE)
+write.csv(index_agreement,       file.path(data_dir, "observability_index_agreement.csv"),    row.names = FALSE)
+iwalk(observed_day_sensitivity, ~ write.csv(as.data.frame(.x),
+      file.path(data_dir, paste0("observability_observed_day_sensitivity_", .y, ".csv"))))
+write.csv(mediation_sensitivity, file.path(data_dir, "mediation_visibility_sensitivity.csv"), row.names = FALSE)
+write.csv(total_effect,          file.path(data_dir, "total_effect_visibility_adjusted.csv"), row.names = FALSE)
+write.csv(groom_versions,        file.path(data_dir, "grooming_strength_denominator_versions.csv"), row.names = FALSE)
+write.csv(mediation_versions,    file.path(data_dir, "mediation_grooming_denominator_versions.csv"), row.names = FALSE)
+```
+
+# Summary of findings
+
+Correlations are standardised regression slopes in the mediation sample
+(n = 33-38) unless stated otherwise.
+
+## Visibility indices (3.1)
+
+- Scan and ad libitum visibility agree moderately for the post-dispersal
+  window (Spearman rho = 0.66) and for mothers (0.64), but poorly for
+  juveniles (0.24), so the two indices measure different things,
+  especially before dispersal.
+- The ad libitum index is stable for observed-day thresholds of 5 or more
+  records per day (rho between thresholds 0.54-0.87). The scan index
+  depends strongly on the threshold (rho -0.54 to 0.83).
+
+## Pre-dispersal (3.2)
+
+- Mothers' visibility increases with maternal rank (scans 0.58, ad libitum
+  0.47) and with the mother's grooming eigenvector centrality (ad libitum
+  0.65). High-ranking, central mothers are recorded more often.
+- Sons' juvenile ad libitum visibility increases with their mother's
+  grooming eigenvector centrality (0.67) and grooming investment (0.50),
+  and decreases with her proximity investment (-0.60).
+- Juvenile degree closely tracks visibility of the same data type (grooming
+  degree vs ad libitum visibility 0.88-0.90; proximity degree vs scan
+  visibility 0.78). Juvenile grooming strength does not.
+
+## Post-dispersal (3.3)
+
+- Male rank one year after immigration is unrelated to visibility in
+  either data type (|r| < 0.1) and to the number of conflicts.
+- Grooming degree tracks ad libitum visibility (0.71). Grooming strength
+  with the both-seen denominator does not (-0.21 and 0.12).
+
+## Mediation with and without visibility (3.4-3.5b)
+
+- Post-dispersal: the negative effect of grooming out-degree on male rank
+  holds for all five maternal predictors. It is unchanged with scan
+  visibility and becomes stronger with ad libitum visibility (-0.61 to
+  -0.79), because visibility increases degree but is unrelated to rank.
+  The effect of grooming out-strength on rank is stable across models
+  (about -0.35).
+- The direct effect of maternal proximity investment on male rank is
+  positive in all models (0.25-0.41), credible in some.
+- Juvenile grooming degree: the effects of maternal rank, grooming
+  investment, proximity investment and mother grooming eigen-centrality
+  hold after adjusting for scan visibility, and are attenuated (but in
+  most cases still credible) after adjusting for ad libitum visibility.
+- Juvenile proximity: the effects of maternal rank and mother grooming
+  eigen-centrality on proximity strength hold in all models. The effects
+  of maternal grooming investment on proximity degree and strength, and of
+  mother proximity eigen-centrality on proximity degree, disappear after
+  adjusting for scan visibility and are not robust.
+
+## Total effect and rank reliability (3.6-3.7)
+
+- The total effect of maternal rank on male rank is not credible in any
+  model (-0.14 to -0.24), with or without the mother's and son's
+  visibility.
+- Restricting to males with at least 5, 10 or 20 conflicts gives the same
+  direction and no credible effect, so the null result is not caused by
+  poorly estimated ranks.
+
+## Grooming denominator (3.8)
+
+- With the original denominator, grooming in- and out-strength correlated
+  strongly with ad libitum visibility (0.86, 0.79), and their mediation
+  estimates changed when visibility was added. With the both-seen
+  denominator, strength is unrelated to visibility (-0.19, 0.13) and the
+  estimates are stable.
+
+## Take-home messages
+
+1. The both-seen ad lib visibility denominator removes the dependence of grooming strength
+   on visibility. The grooming strength results reported with the
+   original denominator were largely driven by visibility.
+2. Degree reflects how much an individual was observed as well as its
+   social behaviour, and should be interpreted with this in mind.
+3. Male rank is not affected by visibility, and the post-dispersal results
+   (grooming out-degree and out-strength effects on rank) are robust.
+4. Juvenile grooming degree effects are robust to scan visibility. Some
+   juvenile proximity effects (maternal grooming investment, mother
+   proximity eigen-centrality) are not robust and should be reported
+   cautiously.
+5. Visibility of mothers and sons is linked to maternal characteristics,
+   so part of the variation in maternal predictors may reflect how often
+   mothers were observed. Visibility does not explain the absence of a
+   total effect of maternal rank on male rank.
