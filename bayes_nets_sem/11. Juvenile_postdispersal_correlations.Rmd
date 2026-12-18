@@ -151,7 +151,11 @@ correlate_juvenile_post_dispersal <- function(adult_specs, juv_specs,
     for (k in 1:draws_use) {
       juv_vals   <- sapply(common_codes, function(id) juv_spec$posteriors[[id]][[juv_spec$field]][k])
       adult_vals <- sapply(common_codes, function(id) adult_spec$posteriors[[id]][[adult_spec$field]][k])
-      r_all[k] <- cor(juv_vals, adult_vals, method = method, use = "complete.obs")
+      r_k <- cor(juv_vals, adult_vals, method = method, use = "complete.obs")
+      n_k <- sum(complete.cases(juv_vals, adult_vals))
+      # We add the sampling uncertainty of r (Fisher z), so the interval reflects both
+      # uncertainty in network position and the finite number of males
+      r_all[k] <- tanh(rnorm(1, atanh(r_k), 1 / sqrt(n_k - 3)))
     }
 
     res <- summarize_network_draws(r_all) %>%
@@ -360,4 +364,56 @@ ggsave(
 # print(p_bygroup)
 ```
 
+```{r}
+# ── Individual change from juvenile to post-dispersal network position ──
+change_data <- map_dfr(mediator_specs_juv, function(juv_spec) {
+  adult_name <- sub("_juv$", "", juv_spec$name)
+  adult_spec <- mediator_specs_adult[[which(sapply(mediator_specs_adult, `[[`, "name") == adult_name)]]
+  codes <- intersect(names(juv_spec$posteriors), names(adult_spec$posteriors))
+
+  tibble(
+    Code   = codes,
+    metric = adult_name,
+    pre    = sapply(codes, function(id) mean(juv_spec$posteriors[[id]][[juv_spec$field]])),
+    post   = sapply(codes, function(id) mean(adult_spec$posteriors[[id]][[adult_spec$field]]))
+  ) %>%
+    mutate(pre_z  = as.numeric(scale(pre)),     # standardised within period
+           post_z = as.numeric(scale(post)))
+})
+
+plot_change <- change_data %>%
+  select(Code, metric, pre_z, post_z) %>%
+  pivot_longer(c(pre_z, post_z), names_to = "period", values_to = "z") %>%
+  mutate(period = factor(period, levels = c("pre_z", "post_z"),
+                         labels = c("Juvenile", "Post-dispersal")),
+         metric = factor(label_map[metric], levels = label_map))
+
+p_change <- ggplot(plot_change, aes(period, z, group = Code)) +
+  geom_line(alpha = 0.35, colour = "grey40") +
+  geom_point(size = 1.2, alpha = 0.6) +
+  facet_wrap(~ metric, ncol = 3) +
+  labs(x = NULL, y = "Network position (z-score within period)") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+print(p_change)
+
+ggsave(file.path(data_dir, "juvenile_vs_postdispersal_individual_change.png"),
+       p_change, width = 9, height = 6, dpi = 300)
+
+p_scatter <- change_data %>%
+  mutate(metric = factor(label_map[metric], levels = label_map)) %>%
+  ggplot(aes(pre_z, post_z)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey70") +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, colour = "black", linewidth = 0.7) +
+  facet_wrap(~ metric, ncol = 3) +
+  coord_equal() +
+  labs(x = "Juvenile network position (z)", y = "Post-dispersal network position (z)") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+print(p_scatter)
+ggsave(file.path(data_dir, "juvenile_vs_postdispersal_scatter.png"), p_scatter, width = 9, height = 6, dpi = 300)
+```
 

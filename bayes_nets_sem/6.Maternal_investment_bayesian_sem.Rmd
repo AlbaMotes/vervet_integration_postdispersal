@@ -1,5 +1,5 @@
 ---
-title: "7. Maternal_investment_v6_bayesian (restructured to match script 5v5)"
+title: "7. Maternal_investment_bayesian"
 author: "Alba Motes Rodrigo"
 date: "`r Sys.Date()`"
 output: html_document
@@ -7,52 +7,40 @@ output: html_document
 
 # Overview
 
-Restructured to follow the EXACT analytical pattern of script 5v5
-(maternal rank mediation), rather than the earlier generic
-predictor-parameterized double loop. Concretely:
+Tests whether post-dispersal social network position mediates the
+relationship between maternal investment and sons' rank one year after
+dispersal.
 
-  - Script 5v5 runs ONE fixed predictor (maternal_elo_z) through a
-    "compile once on draw 1, then update() per subsequent draw" joint
-    brms model, looping over a single mediator_specs list, with one
-    TEST chunk and one FULL RUN chunk that saves PARTIAL results after
-    each mediator and a final combined output at the end.
+Predictors (maternal investment during the son's juvenile period, DOB to
+juvenile_period_end, in the natal group):
+  - mom_groom_proportion: proportion of the mother's grooming days on which
+    she groomed the son (ad libitum grooming data)
+  - mom_prox_proportion: proportion of the mother's scans in which the son
+    was close to her (scan data)
+Both are calculated here and saved to emigrants_full_merged.csv.
 
-  - This script now does exactly that TWICE - once for each maternal
-    investment predictor (mom_groom_proportion, mom_prox_proportion) -
-    as two independent, sequential pipelines, each with its own
-    sem_data, its own TEST chunk, and its own FULL RUN chunk. The two
-    full runs are then combined at the end into a single results
-    table/rds, matching the original script 7 output files.
+Mediators (son's position in his immigration group during the first year
+after immigration; posterior draws from scripts 2 and 3.2):
+proximity strength and degree, grooming in- and out-strength, grooming in-
+and out-degree.
 
-The underlying model is unchanged from script 7's prior version and
-still carries BOTH validated fixes from script 5v5:
+Outcome: son's Elo rating among adult males one year after immigration
+(elo_one_year_male_male).
 
-  1. weights(obs_weight) implements a FREQUENCY-type weight in brms
-     (as if an observation with weight 0.25 contributes a quarter of a
-     full observation), not measurement-precision downweighting.
-     FIXED: sigma ~ obs_weight (heteroscedastic/distributional
-     regression) is used in BOTH equations instead.
+Model: for each predictor and mediator, a joint multivariate brms model
+  bf(mediator_z ~ predictor_z, sigma ~ obs_weight) +
+  bf(male_elo_z ~ mediator_z + predictor_z, sigma ~ obs_weight) +
+  set_rescor(FALSE)
+where obs_weight is the proportion of the first post-dispersal year the son
+was present in the group. The model is compiled once and refitted on each
+of 1000 posterior draws of the mediator, so uncertainty in network
+position is propagated into the estimates of paths a, b, c' and the
+indirect effect (a x b). Convergence is checked on the first draw with
+summarise_draws(as_draws_df(fit)).
 
-  2. Fitting mediator and outcome equations as two SEPARATE brm()
-     calls approximates p(a|D1) x p(b|D2), not the genuine joint
-     posterior p(a,b|D). FIXED: both equations are fit as ONE joint
-     multivariate brms model (bf_mediator + bf_outcome), so a, b, c'
-     are drawn together, properly paired, from the same MCMC draws.
-
-Residual correlation (set_rescor) is NOT included - tested in script
-5v5 and found not well identified at this sample size.
-
-Convergence must be checked via summarise_draws(as_draws_df(fit)), NOT
-posterior::ess_bulk(as_draws_array(fit)) - the latter returned spurious
-NA/near-zero values during validation testing.
-
-Predictors (run sequentially, each as its own full script-5-style
-pipeline): mom_groom_proportion, mom_prox_proportion.
-Mediators (same 6 raw network mediators as script 5v5, reused for both
-predictor pipelines): prox_strength, prox_degree, groom_out_strength,
-groom_in_strength, groom_out_degree, groom_in_degree. (PC1/PC2 dropped.)
-Outcome: elo_one_year_male_male (same-sex-only, matching script
-5v4/5v5's convention).
+Outputs: investment_mediation_bayesian.csv (summary per predictor,
+mediator and path) and investment_pooled_posteriors_bayesian.rds (pooled
+posterior draws).
 
 ```{r setup}
 library(dplyr)
@@ -93,6 +81,14 @@ group_abbreviations <- c("Baie Dankie" = "BD", "Noha" = "NH", "Ankhase" = "AK",
 grooming_data$date <- as.Date(grooming_data$date)
 grooming_data$idindividual1 <- tolower(as.character(grooming_data$idindividual1))
 grooming_data$idindividual2 <- tolower(as.character(grooming_data$idindividual2))
+# Grooming records with several IDs in one cell (e.g. "mevr;nurk") are split
+# into one row per individual, as in the grooming networks
+grooming_data <- grooming_data %>%
+  tidyr::separate_rows(idindividual1, sep = "[;,]") %>%
+  tidyr::separate_rows(idindividual2, sep = "[;,]") %>%
+  mutate(idindividual1 = trimws(idindividual1),
+         idindividual2 = trimws(idindividual2)) %>%
+  filter(idindividual1 != "", idindividual2 != "", idindividual1 != idindividual2)
 grooming_data$group_Abbreviation <- group_abbreviations[grooming_data$group]
 
 emigrants_full$Code <- tolower(emigrants_full$Code)
@@ -581,58 +577,3 @@ tryCatch({
 
 print(as.data.frame(full_summary_bayes), row.names = FALSE)
 ```
-
-```{r}
-prox_posteriors <- readRDS(file.path(data_dir, "prox_posteriors.rds"))
-mediator_specs_patch <- list(
-  list(name = "prox_degree", posteriors = prox_posteriors, field = "prox_degree")
-)
-
-all_results_patch6 <- list()
-all_pooled_patch6  <- list()
-
-out6_groom <- tryCatch(
-  run_investment_mediation_bayesian_joint(
-    sem_data_groom, "mom_groom_proportion", "Maternal grooming investment",
-    mediator_specs_patch[[1]], num_draws = 1000, chains = 2, iter = 2000, warmup = 1000
-  ), error = function(e) { cat("  ERROR (groom):", e$message, "\n"); NULL }
-)
-if (!is.null(out6_groom)) {
-  key <- "Maternal grooming investment -> prox_degree"
-  all_results_patch6[[key]] <- out6_groom$summary
-  all_pooled_patch6[[key]]  <- out6_groom$pooled_posterior
-}
-
-out6_prox <- tryCatch(
-  run_investment_mediation_bayesian_joint(
-    sem_data_prox, "mom_prox_proportion", "Maternal proximity investment",
-    mediator_specs_patch[[1]], num_draws = 1000, chains = 2, iter = 2000, warmup = 1000
-  ), error = function(e) { cat("  ERROR (prox):", e$message, "\n"); NULL }
-)
-if (!is.null(out6_prox)) {
-  key <- "Maternal proximity investment -> prox_degree"
-  all_results_patch6[[key]] <- out6_prox$summary
-  all_pooled_patch6[[key]]  <- out6_prox$pooled_posterior
-}
-
-existing_summary6 <- read.csv("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/investment_mediation_bayesian.csv")
-existing_pooled6  <- readRDS("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/investment_pooled_posteriors_bayesian.rds")
-
-file.copy("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/investment_mediation_bayesian.csv",
-          paste0("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/investment_mediation_bayesian_backup_",
-                 format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"), overwrite = FALSE)
-
-updated_summary6 <- bind_rows(existing_summary6 %>% filter(mediator != "prox_degree"),
-                              bind_rows(all_results_patch6))
-stale_keys6 <- grep("-> prox_degree$", names(existing_pooled6), value = TRUE)
-updated_pooled6 <- c(existing_pooled6[setdiff(names(existing_pooled6), stale_keys6)], all_pooled_patch6)
-
-write.csv(updated_summary6,
-          "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/investment_mediation_bayesian.csv",
-          row.names = FALSE)
-saveRDS(updated_pooled6,
-        "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/investment_pooled_posteriors_bayesian.rds")
-cat("Script 6: prox_degree patched for both predictors.\n")
-
-```
-

@@ -57,7 +57,12 @@ scans         <- read.csv("/Users/alba/Library/Mobile Documents/com~apple~CloudD
 grooming_data$date <- as.Date(grooming_data$date)
 grooming_data$idindividual1 <- tolower(as.character(grooming_data$idindividual1))
 grooming_data$idindividual2 <- tolower(as.character(grooming_data$idindividual2))
-
+#this splits cells in the grooming data with multiple individuals into separate instances.
+grooming_data <- grooming_data %>%
+  tidyr::separate_rows(idindividual1, sep = "[;,]") %>%
+  tidyr::separate_rows(idindividual2, sep = "[;,]") %>%
+  mutate(idindividual1 = trimws(idindividual1), idindividual2 = trimws(idindividual2)) %>%
+  filter(idindividual1 != "", idindividual2 != "", idindividual1 != idindividual2)
 scans$date <- as.Date(scans$date)
 
 group_abbreviations <- c("Baie Dankie" = "BD", "Noha" = "NH", "Ankhase" = "AK",
@@ -722,6 +727,7 @@ full_summary_juv %>%
 Higher ranking mothers have sons with higher frequency of proximity interactions
 (mean β = 0.387, 95% CI [0.022, 0.751], pd = 98.1%)
 
+
 ```{r}
 library(ggplot2)
 library(dplyr)
@@ -785,5 +791,3 @@ ggplot(plot_data_juv, aes(x = mediator_label, y = estimate_mean, color = directi
     legend.position = "none"
   )
 ```
-
-

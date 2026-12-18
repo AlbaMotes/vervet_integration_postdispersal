@@ -84,6 +84,12 @@ library(posterior)
 # Load data
 
 ```{r load-data}
+
+data_dir     <- "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data"
+analyses_dir <- "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Analyses/bayes_nets_sem"
+source(file.path(analyses_dir, "both_seen_helpers.R"))
+seen_days <- load_seen_days(data_dir)   # ad libitum records only
+
 emigrants_full <- read.csv(
   "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/emigrants_full_merged.csv"
 )
@@ -112,6 +118,13 @@ group_abbreviations <- c("Baie Dankie" = "BD", "Noha" = "NH", "Ankhase" = "AK",
 grooming_data$date <- as.Date(grooming_data$date)
 grooming_data$idindividual1 <- tolower(as.character(grooming_data$idindividual1))
 grooming_data$idindividual2 <- tolower(as.character(grooming_data$idindividual2))
+grooming_data <- grooming_data %>%
+  tidyr::separate_rows(idindividual1, sep = "[;,]") %>%
+  tidyr::separate_rows(idindividual2, sep = "[;,]") %>%
+  mutate(idindividual1 = trimws(idindividual1),
+         idindividual2 = trimws(idindividual2)) %>%
+  filter(idindividual1 != "", idindividual2 != "", idindividual1 != idindividual2)
+
 grooming_data$group_Abbreviation <- group_abbreviations[grooming_data$group]
 
 emigrants_full$Code <- tolower(emigrants_full$Code)
@@ -205,20 +218,16 @@ extract_mother_grooming_eigen <- function(grooming_data, mother_windows, num_dra
 
     if (nrow(window_groom) == 0) next
 
-    indiv_days <- window_groom %>%
-      tidyr::pivot_longer(cols = c(idindividual1, idindividual2), values_to = "individual") %>%
-      group_by(individual) %>%
-      summarise(days_observed = n_distinct(date), .groups = "drop")
-
     dyadic_data <- window_groom %>%
       filter(idindividual1 != "", idindividual2 != "", !is.na(idindividual1), !is.na(idindividual2)) %>%
       mutate(node_1 = pmin(idindividual1, idindividual2), node_2 = pmax(idindividual1, idindividual2)) %>%
       filter(node_1 != node_2) %>%
       group_by(node_1, node_2) %>%
       summarise(event = n_distinct(date), .groups = "drop") %>%
-      left_join(indiv_days, by = c("node_1" = "individual")) %>% rename(days_1 = days_observed) %>%
-      left_join(indiv_days, by = c("node_2" = "individual")) %>% rename(days_2 = days_observed) %>%
-      mutate(duration = days_1 + days_2 - event)
+      add_both_seen_duration(seen_days, group_name, win_start, win_end,
+                             id_a = "node_1", id_b = "node_2")
+
+    if (any(is.na(dyadic_data$duration))) next
 
     if (nrow(dyadic_data) == 0 || !mom_code %in% c(dyadic_data$node_1, dyadic_data$node_2)) next
 
@@ -305,6 +314,7 @@ extract_mother_proximity_eigen <- function(scans, mother_windows, num_draws = 10
 ```
 
 ```{r run-mother-eigen-extraction}
+set.seed(1)
 mother_windows <- get_mother_windows(emigrants_full)
 cat("Unique mother-windows to process:", nrow(mother_windows), "\n") #80
 
@@ -319,6 +329,8 @@ mother_prox_eigen_posteriors  <- mother_prox_eigen$posteriors
 
 # Join the mother eigenvector centrality summaries onto emigrants_full
 emigrants_full <- emigrants_full %>%
+  select(-any_of(c("mom_groom_eigen_mean", "n_dyads_mom_groom",
+                   "mom_prox_eigen_mean",  "n_dyads_mom_prox"))) %>%
   left_join(mother_groom_eigen$summaries, by = c("Momcode", "BirthGp", "DOB")) %>%
   left_join(mother_prox_eigen$summaries,  by = c("Momcode", "BirthGp", "DOB"))
 
@@ -696,9 +708,7 @@ print(as.data.frame(full_summary_eigen), row.names = FALSE)
 ```
 
 ```{r}
-emigrants_full <- emigrants_full %>%
-  left_join(mother_groom_eigen$summaries, by = c("Momcode", "BirthGp", "DOB")) %>%
-  left_join(mother_prox_eigen$summaries,  by = c("Momcode", "BirthGp", "DOB"))
+
 cat("=== Correlation: mother's own rank vs. her own network centrality ===\n\n")
 
 cat("mother_avg_elo vs mom_groom_eigen_mean:\n")
@@ -706,61 +716,5 @@ print(cor.test(emigrants_full$mother_avg_elo, emigrants_full$mom_groom_eigen_mea
 
 cat("\nmother_avg_elo vs mom_prox_eigen_mean:\n")
 print(cor.test(emigrants_full$mother_avg_elo, emigrants_full$mom_prox_eigen_mean, use = "complete.obs"))
-```
-
-```{r}
-mediator_specs_patch <- list(
-  list(name = "prox_degree", posteriors = prox_posteriors, field = "prox_degree")
-)
-
-all_results_patch7 <- list()
-all_pooled_patch7  <- list()
-
-out7_groom <- tryCatch(
-  run_mother_eigen_mediation_bayesian_joint(
-    sem_data_mom_groom_eigen, mother_groom_eigen_posteriors, "mom_groom_eigen",
-    "Mother grooming eigen-centrality", mediator_specs_patch[[1]],
-    num_draws = 1000, chains = 2, iter = 2000, warmup = 1000
-  ), error = function(e) { cat("  ERROR (groom eigen):", e$message, "\n"); NULL }
-)
-if (!is.null(out7_groom)) {
-  key <- "Mother grooming eigen-centrality -> prox_degree"
-  all_results_patch7[[key]] <- out7_groom$summary
-  all_pooled_patch7[[key]]  <- out7_groom$pooled_posterior
-}
-
-out7_prox <- tryCatch(
-  run_mother_eigen_mediation_bayesian_joint(
-    sem_data_mom_prox_eigen, mother_prox_eigen_posteriors, "mom_prox_eigen",
-    "Mother proximity eigen-centrality", mediator_specs_patch[[1]],
-    num_draws = 1000, chains = 2, iter = 2000, warmup = 1000
-  ), error = function(e) { cat("  ERROR (prox eigen):", e$message, "\n"); NULL }
-)
-if (!is.null(out7_prox)) {
-  key <- "Mother proximity eigen-centrality -> prox_degree"
-  all_results_patch7[[key]] <- out7_prox$summary
-  all_pooled_patch7[[key]]  <- out7_prox$pooled_posterior
-}
-
-existing_summary7 <- read.csv("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/sem_mother_eigen_network_results_bayesian.csv")
-existing_pooled7  <- readRDS("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/sem_mother_eigen_network_pooled_posteriors_bayesian.rds")
-
-file.copy("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/sem_mother_eigen_network_results_bayesian.csv",
-          paste0("/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/sem_mother_eigen_network_results_bayesian_backup_",
-                 format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"), overwrite = FALSE)
-
-updated_summary7 <- bind_rows(existing_summary7 %>% filter(mediator != "prox_degree"),
-                              bind_rows(all_results_patch7))
-stale_keys7 <- grep("-> prox_degree$", names(existing_pooled7), value = TRUE)
-updated_pooled7 <- c(existing_pooled7[setdiff(names(existing_pooled7), stale_keys7)], all_pooled_patch7)
-
-write.csv(updated_summary7,
-          "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/sem_mother_eigen_network_results_bayesian.csv",
-          row.names = FALSE)
-saveRDS(updated_pooled7,
-        "/Users/alba/Library/Mobile Documents/com~apple~CloudDocs/Postdoc_UNIL/Vervet_projects/Pooja_chapter_matrank/Data/sem_mother_eigen_network_pooled_posteriors_bayesian.rds")
-cat("Script 7: prox_degree patched for both predictors.\n")
-
-
 ```
 

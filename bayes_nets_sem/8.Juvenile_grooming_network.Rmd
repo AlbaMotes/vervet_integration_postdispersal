@@ -30,6 +30,20 @@ group_abbreviations <- c("Baie Dankie" = "BD", "Noha" = "NH", "Ankhase" = "AK",
                          "Kubu" = "KB", "Lemon Tree" = "LT", "Crossing" = "CR",
                          "IFamily" = "IF")
 affiliative$group_Abbreviation <- group_abbreviations[affiliative$group]
+
+analyses_dir <- file.path(data_dir, "..", "Analyses", "bayes_nets_sem")
+source(file.path(analyses_dir, "both_seen_helpers.R"))
+seen_days <- load_seen_days(data_dir)   # ad libitum records only
+
+# Grooming records with several IDs in one cell ("a;b") -> one row per individual
+grooming_data <- grooming_data %>%
+  mutate(idindividual1 = tolower(trimws(as.character(idindividual1))),
+         idindividual2 = tolower(trimws(as.character(idindividual2)))) %>%
+  tidyr::separate_rows(idindividual1, sep = "[;,]") %>%
+  tidyr::separate_rows(idindividual2, sep = "[;,]") %>%
+  mutate(idindividual1 = trimws(idindividual1),
+         idindividual2 = trimws(idindividual2)) %>%
+  filter(idindividual1 != "", idindividual2 != "", idindividual1 != idindividual2)
 ```
 
 # Build the juvenile window
@@ -210,8 +224,13 @@ extract_male_grooming_metrics_juvenile <- function(grooming_data, affiliative,
       group_by(groomer = idindividual1, groomee = idindividual2) %>%
       summarise(event = n_distinct(date), .groups = "drop") %>%
       filter(groomer != groomee) %>%
-      mutate(duration = days_observed)
+      add_both_seen_duration(seen_days, group_name, start_date, end_date,
+                             id_a = "groomer", id_b = "groomee")
 
+    if (any(is.na(dyadic_data$duration))) {
+      message("No ad lib records for ", group_name, " (", male_code, ", juvenile) - skipping")
+      next
+    }
     if (nrow(dyadic_data) == 0) {
       message("No grooming dyads for ", male_code, " (juvenile)")
       next
@@ -307,6 +326,7 @@ extract_male_grooming_metrics_juvenile <- function(grooming_data, affiliative,
 # Run and save
 
 ```{r run-juvenile-grooming}
+set.seed(1)
 groom_results_juv <- extract_male_grooming_metrics_juvenile(
   grooming_data, affiliative, emigrants_juv, group_presence_matrices,
   num_draws = 1000
@@ -334,6 +354,7 @@ summary(groom_results_juv$summaries %>%
 ```
 
 ```{r}
+set.seed(1)
 extract_male_grooming_metrics_juvenile_no_mom <- function(grooming_data, affiliative,
                                                             emigrants_juv, group_presence_matrices,
                                                             num_draws = 1000,
@@ -386,7 +407,7 @@ extract_male_grooming_metrics_juvenile_no_mom <- function(grooming_data, affilia
       next
     }
 
-    # ── NEW: exclude the mother-son dyad entirely before building the
+    # exclude the mother-son dyad entirely before building the
     # network, so this male's own network metrics do not include any
     # direct grooming with his mother during the juvenile window ──────
     n_before <- nrow(group_groom)
@@ -401,7 +422,13 @@ extract_male_grooming_metrics_juvenile_no_mom <- function(grooming_data, affilia
       group_by(groomer = idindividual1, groomee = idindividual2) %>%
       summarise(event = n_distinct(date), .groups = "drop") %>%
       filter(groomer != groomee) %>%
-      mutate(duration = days_observed)
+      add_both_seen_duration(seen_days, group_name, start_date, end_date,
+                             id_a = "groomer", id_b = "groomee")
+
+    if (any(is.na(dyadic_data$duration))) {
+      message("No ad lib records for ", group_name, " (", male_code, ", juvenile) - skipping")
+      next
+    }
 
     if (nrow(dyadic_data) == 0) {
       message("No grooming dyads for ", male_code, " (juvenile, mom excluded)")
@@ -536,5 +563,14 @@ comparison_simple <- emigrants_juv %>%
 
 cor.test(comparison_simple$in_with, comparison_simple$in_without)
 cor.test(comparison_simple$out_with, comparison_simple$out_without)
+
+deg_cmp <- groom_results_juv$summaries %>%
+  select(Code, in_deg = in_degree_mean, out_deg = out_degree_mean) %>%
+  inner_join(groom_results_juv_nomom$summaries %>%
+               select(Code, in_deg_nomom = in_degree_mean, out_deg_nomom = out_degree_mean),
+             by = "Code")
+
+cor(deg_cmp$in_deg,  deg_cmp$in_deg_nomom)
+cor(deg_cmp$out_deg, deg_cmp$out_deg_nomom)
 ```
 
